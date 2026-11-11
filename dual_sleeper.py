@@ -106,8 +106,8 @@ def set_power_scheme(guid):
 
 def restore_original_power_scheme():
     """起動時に保存した元の電源プロファイルへ 100% 確実に復元します。"""
-    global original_power_plan_guid, original_power_plan_name, is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied
-    if (is_power_saver_applied or is_ultimate_plan_applied or is_ai_plan_applied) and original_power_plan_guid:
+    global original_power_plan_guid, original_power_plan_name, is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
+    if (is_power_saver_applied or is_ultimate_plan_applied or is_ai_plan_applied or is_cpu_plan_applied) and original_power_plan_guid:
         if set_power_scheme(original_power_plan_guid):
             name_str = f" ({original_power_plan_name})" if original_power_plan_name else ""
             print(f"\n{get_timestamp()} [電源プロファイル復元] 元の電源プラン{name_str} へ安全に自動復元しました。")
@@ -2221,8 +2221,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     is_lightning_forecast_risk = False
     current_clear_time_info = ""
 
-    try:
-        while True:
+    while True:
+        try:
             # 5秒の監視ループを 0.1秒単位の超爆速ループに分割し、キーレスポンスを向上
             check_interval = config.get('check_interval_seconds', 5)
             sub_loops = int(check_interval / 0.1)
@@ -2394,7 +2394,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     weather_title="⚡️ 落雷警報アラート (大気超不安定 DANGER)"
                                 )
                                 time.sleep(3.0) # 通知送信完了待ち
-                                execute_power_command(use_hibernate=True)
+                                go_to_sleep(hibernate=True)
                             else:
                                 print(f"\n{get_timestamp()} [落雷警報] ⚡ {loc_desc or '端末周辺'}で大気超不安定（落雷警戒）が検出されました！({thunder_msg} | {clear_time_info})")
                                 send_notifications(
@@ -3395,15 +3395,18 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         else:
                             print(f"\r{get_timestamp()} [モニターOFF] 通信待機中... | 通信: {speed:.1f} KB/s | GPU: {gpu_util}%  ", end="", flush=True)
 
-    except KeyboardInterrupt:
-        print("\n監視プログラムを終了しました。")
-        turn_on_monitor()
-    except Exception as e:
-        print(f"\n{get_timestamp()} [重大エラー] 予期せぬ例外が発生したため、メインループを保護・再開します: {e}")
-        time.sleep(3.0)
-        # 念のため元プランの復元とモニター点灯
-        restore_original_power_scheme()
-        turn_on_monitor()
+        except KeyboardInterrupt:
+            print("\n監視プログラムを終了しました。")
+            turn_on_monitor()
+            break
+        except Exception as e:
+            # 例外で監視そのものが終了しないよう、一時状態をリセットしてループを継続する
+            print(f"\n{get_timestamp()} [重大エラー] 予期せぬ例外が発生しました。監視ループを継続します: {e}")
+            is_sleep_pending = False
+            telegram_extend_request = False
+            # 念のため電源プランだけは元のプランへ復元する（モニター状態は状態遷移側に委ねる）
+            restore_original_power_scheme()
+            time.sleep(3.0)
 
 if __name__ == "__main__":
     main()
