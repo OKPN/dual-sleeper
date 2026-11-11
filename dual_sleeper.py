@@ -8,6 +8,7 @@ import datetime
 import socket
 import urllib.request
 import urllib.error
+import urllib.parse
 import subprocess
 import psutil
 import glob
@@ -102,12 +103,12 @@ def set_power_scheme(guid):
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         subprocess.run(["powercfg", "/setactive", guid], creationflags=flags, check=True)
         return True
-    except Exception as e:
+    except Exception:
         return False
 
 def restore_original_power_scheme():
     """起動時に保存した元の電源プロファイルへ 100% 確実に復元します。"""
-    global original_power_plan_guid, original_power_plan_name, is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
+    global is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
     if (is_power_saver_applied or is_ultimate_plan_applied or is_ai_plan_applied or is_cpu_plan_applied) and original_power_plan_guid:
         if set_power_scheme(original_power_plan_guid):
             name_str = f" ({original_power_plan_name})" if original_power_plan_name else ""
@@ -213,21 +214,38 @@ last_hotkey_time = 0.0
 # コントローラー前回の入力状態記憶用辞書 (プレイヤー0〜3: デッドゾーン対応)
 last_controller_states = {}
 
+def _com_release(ptr):
+    """COM インターフェースポインタを IUnknown::Release (vtable index 2) で解放します。
+    CoTaskMemFree は COM が割り当てたメモリ用であり、インターフェースの解放には使いません。"""
+    if not ptr:
+        return
+    try:
+        vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(
+            ctypes.cast(vtable, ctypes.POINTER(ctypes.c_void_p))[2]
+        )
+        release(ptr)
+    except Exception:
+        pass
+
 def is_audio_session_active():
     """
     Windows Core Audio API (WASAPI) を ctypes 経由で呼び出し、
     現在スピーカーまたはマイクでアクティブな音声セッション（Discord/LINE等の通話・音声再生）が存在するか判定します。
+    COM インターフェースは IUnknown::Release で解放し、CoInitialize と CoUninitialize を必ず対にします。
     """
+    enumerator = ctypes.c_void_p()
+    com_initialized = False
     try:
         # COM初期化
         ctypes.windll.ole32.CoInitialize(None)
+        com_initialized = True
 
         CLSID_MMDeviceEnumerator = GUID(0xBCDE0380, 0x1DED, 0x467C, (ctypes.c_ubyte * 8)(0x96, 0xC7, 0x4D, 0x61, 0x16, 0x09, 0x71, 0x35))
         IID_IMMDeviceEnumerator = GUID(0xA95664D2, 0x9614, 0x4F35, (ctypes.c_ubyte * 8)(0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6))
         IID_IAudioSessionManager2 = GUID(0x77AA99A0, 0x1BD6, 0x484F, (ctypes.c_ubyte * 8)(0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F))
 
         # COM クラスインスタンス作成
-        enumerator = ctypes.c_void_p()
         hr = ctypes.windll.ole32.CoCreateInstance(
             ctypes.byref(CLSID_MMDeviceEnumerator),
             None,
@@ -240,16 +258,16 @@ def is_audio_session_active():
 
         # VTBL 経由で IMMDeviceEnumerator::GetDefaultAudioEndpoint を呼び出し
         # eRender = 0 (スピーカー/出力), eCapture = 1 (マイク/入力), eConsole = 0
-        device = ctypes.c_void_p()
         # GetDefaultAudioEndpoint is at index 4 in IMMDeviceEnumerator vtable
         enum_vtable = ctypes.cast(enumerator, ctypes.POINTER(ctypes.c_void_p))[0]
         get_default_endpoint = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
             ctypes.cast(enum_vtable, ctypes.POINTER(ctypes.c_void_p))[4]
         )
-        
+
         # スピーカー(0) と マイク(1) の両方をチェック
         is_active = False
         for flow_type in (0, 1):
+            device = ctypes.c_void_p()
             hr = get_default_endpoint(enumerator, flow_type, 0, ctypes.byref(device))
             if hr == 0 and device:
                 # IMMDevice::Activate -> IAudioSessionManager2 (index 3 in IMMDevice vtable)
@@ -259,7 +277,7 @@ def is_audio_session_active():
                 )
                 session_mgr = ctypes.c_void_p()
                 hr_act = activate(device, ctypes.byref(IID_IAudioSessionManager2), 1, None, ctypes.byref(session_mgr))
-                
+
                 if hr_act == 0 and session_mgr:
                     # IAudioSessionManager2::GetSessionEnumerator (index 5 in IAudioSessionManager2 vtable)
                     mgr_vtable = ctypes.cast(session_mgr, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -268,7 +286,7 @@ def is_audio_session_active():
                     )
                     session_enum = ctypes.c_void_p()
                     hr_enum = get_session_enum(session_mgr, ctypes.byref(session_enum))
-                    
+
                     if hr_enum == 0 and session_enum:
                         # IAudioSessionEnumerator::GetCount (index 3)
                         enum_vt = ctypes.cast(session_enum, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -278,7 +296,7 @@ def is_audio_session_active():
                         get_session = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
                             ctypes.cast(enum_vt, ctypes.POINTER(ctypes.c_void_p))[4]
                         )
-                        
+
                         count = ctypes.c_int(0)
                         if get_count(session_enum, ctypes.byref(count)) == 0:
                             for idx in range(count.value):
@@ -294,18 +312,24 @@ def is_audio_session_active():
                                         # AudioSessionStateActive = 1
                                         if state_val.value == 1:
                                             is_active = True
-                                            ctypes.windll.ole32.CoTaskMemFree(session_ctrl)
-                                            break
-                                    ctypes.windll.ole32.CoTaskMemFree(session_ctrl)
-                        ctypes.windll.ole32.CoTaskMemFree(session_enum)
-                    ctypes.windll.ole32.CoTaskMemFree(session_mgr)
-                ctypes.windll.ole32.CoTaskMemFree(device)
+                                    _com_release(session_ctrl)
+                                    if is_active:
+                                        break
+                        _com_release(session_enum)
+                    _com_release(session_mgr)
+                _com_release(device)
             if is_active:
                 break
-        ctypes.windll.ole32.CoTaskMemFree(enumerator)
         return is_active
     except Exception:
         return False
+    finally:
+        _com_release(enumerator)
+        if com_initialized:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
 def calculate_median(data_list):
     """通信速度データリストの中央値(Median)を計算して返します。"""
@@ -336,7 +360,6 @@ def check_controller_activity():
     ボタン押下やデッドゾーンを超えるスティック/トリガー操作が行われた場合のみ True を返します。
     (※高ポーリングによるdwPacketNumber単体の変動は無視し、無操作放置の誤検知を完全防止)
     """
-    global xinput_dll, last_controller_states
     if not xinput_dll:
         return False
 
@@ -606,7 +629,7 @@ def send_discord_notification(webhook_url, message):
     )
     try:
         # タイムアウトを15秒に設定して送信
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=15):
             pass
     except Exception as e:
         print(f"\n{get_timestamp()} [警告] Discord通知の送信に失敗しました: {e}")
@@ -629,7 +652,7 @@ def send_telegram_notification(bot_token, chat_id, message):
     )
     try:
         # タイムアウトを15秒に設定して送信（ネットワーク遅延に対応）
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with urllib.request.urlopen(req, timeout=15):
             pass
     except Exception as e:
         print(f"\n{get_timestamp()} [警告] Telegram通知の送信に失敗しました: {e}")
@@ -810,6 +833,11 @@ def get_address_from_coords(lat, lon):
         except Exception:
             pass
             
+    # 取得できた場合のみキャッシュする (失敗時は次回チェックで再試行する)
+    if address_str and cache_key is not None:
+        _ADDRESS_CACHE[cache_key] = address_str
+    return address_str
+
 WMO_WEATHER_MAP = {
     0: "☀️ 快晴", 1: "🌤️ 晴れ", 2: "⛅ 一部曇り", 3: "☁️ 曇り",
     45: "🌫️ 霧", 48: "🌫️ 着氷性の霧",
@@ -826,7 +854,7 @@ WMO_WEATHER_MAP = {
 def check_lightning_alert(lat_or_cfg, lon=None, lookahead_hours=3):
     """
     Open-Meteo API を叩いて指定された緯度・経度(または config)の現在の天気、今後の雷予報、および雷解除予想時刻をチェックします。
-    戻り値: (is_thunder_now, weather_code_desc, location_info_str, is_thunder_forecast, forecast_desc, clear_time_info)
+    戻り値: (is_thunder_now, weather_code_desc, location_info_str, is_thunder_forecast, forecast_desc, clear_time_info, max_now_cape, max_fc_cape, hourly_capes_12h)
     """
     is_addr_mode = False
     addr_display = ""
@@ -919,7 +947,6 @@ def check_lightning_alert(lat_or_cfg, lon=None, lookahead_hours=3):
                 for item in data_list:
                     h_capes = item.get("hourly", {}).get("cape", [])
                     h_precs = item.get("hourly", {}).get("precipitation", [])
-                    h_wcodes = item.get("hourly", {}).get("weather_code", [])
                     
                     if start_idx < len(h_capes):
                         now_c = h_capes[start_idx] or 0.0
@@ -1056,7 +1083,8 @@ def get_weather_report(config):
     
     # check_lightning_alert の判定を100%そのまま使用
     res = check_lightning_alert(lightning_cfg, lookahead_hours=fc_hours)
-    is_now, weather_desc, loc_desc, is_fc, forecast_desc, clear_info_str = res[0], res[1], res[2], res[3], res[4], res[5]
+    is_now, weather_desc, loc_desc = res[0], res[1], res[2]
+    forecast_desc, clear_info_str = res[4], res[5]
     now_cape = res[6] if len(res) >= 7 else 0.0
     fc_cape = res[7] if len(res) >= 8 else 0.0
     hourly_capes_12h = res[8] if len(res) >= 9 else []
@@ -1106,15 +1134,22 @@ def get_weather_report(config):
     cape_12h_block = "\n".join(cape_list_lines) if cape_list_lines else "・データ取得なし"
     
     pc_name = get_computer_name()
-    return (
+    report = (
         f"🌩️ **[{pc_name}] 現在の天気・防災レポート**\n"
         f"📍 **観測地点:** {loc_desc}\n"
+        f"{thunder_status_str}\n"
         f"🌤️ **天候:** {weather_str}{prec_str}\n"
         f"🌡️ **気温:** `{temp_str}`\n"
-        f"⚡ **雷エネルギー (CAPE):** {cape_status_str}\n\n"
+        f"⚡ **雷エネルギー (CAPE):** {cape_status_str}\n"
+        f"📈 **今後{fc_hours}時間の最大CAPE:** `{fc_cape:.0f} J/kg`\n\n"
         f"📊 **今後12時間の雷エネルギー (CAPE) 予報:**\n"
         f"{cape_12h_block}"
     )
+    if forecast_desc:
+        report += f"\n\n🔮 **雷予報:** {forecast_desc}"
+    if clear_info_str:
+        report += f"\n🕐 **解除見込み:** {clear_info_str}"
+    return report
 
 def get_gpu_status(protect_processes, min_vram_mb=500):
     """
@@ -1775,8 +1810,7 @@ def hotkey_worker():
 def telegram_worker(bot_token, chat_id, pc_name):
     """Telegramのロングポーリング受信を専門に行う非同期ワーカースレッドです。"""
     global force_power_mode, telegram_offset
-    global current_state_num, current_idle_sec, current_net_speed, current_net_median_speed, current_net_max_speed, current_net_baseline_speed, current_net_dynamic_limit, current_low_net_sec, current_gpu_util, current_media_force_until, current_status_reason
-    global is_sleep_pending, telegram_extend_request, is_lightning_forecast_risk, lightning_alert_active
+    global telegram_extend_request
     
     if not bot_token or not chat_id:
         return
@@ -2007,6 +2041,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             f"·{rem_label}: {rem_time_str}\n"
                             f"·GPU使用率: {current_gpu_util} %\n"
                             f"·ゲームサーバ保護: `{game_srv_str}`\n"
+                            f"·落雷: `{lightning_status_str}`\n"
                             f"·強制点灯: `{media_str}`\n"
                             f"·電源予約: `{mode_str}`\n"
                             f"·サーバモード: `{server_str}`"
@@ -2087,7 +2122,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     if reply_text:
                         send_telegram_notification(bot_token, chat_id, reply_text)
                         
-        except Exception as e:
+        except Exception:
             # ネット切断等の一時的な例外は、ログを汚さないためスルーして5秒後に再試行
             time.sleep(5)
 
@@ -2326,7 +2361,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     game_gpu_idle_start_time = None
     ai_gpu_idle_start_time = None
     cpu_heavy_start_time = None
-    monitor_off_input_time = None
     last_wakeup_time = time.monotonic()
     last_controller_input_time = 0.0
     
@@ -2343,7 +2377,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     # AI処理 / 生成完了通知用変数
     ai_session_start_time = None
     ai_session_max_gpu = 0.0
-    ai_session_proc_name = ""
     ai_session_drop_start_time = None
     
     standby_limit = config.get("standby_after_monitor_off_seconds", 300)
@@ -2380,7 +2413,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     last_lightning_check_time = 0
     lightning_alert_active = False
     is_lightning_forecast_risk = False
-    current_clear_time_info = ""
 
     while True:
         try:
@@ -2422,7 +2454,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             turn_off_monitor()
                             time.sleep(1.0)
                             state = 2
-                            monitor_off_input_time = get_last_input_time_raw()
                             last_mouse_x, last_mouse_y = get_mouse_position()
                             low_net_standby_start_time = None
                     break # インナーループを出てメイン処理へ
@@ -2492,7 +2523,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     res_alert = check_lightning_alert(lightning_cfg, lookahead_hours=fc_hours)
                     is_thunder, thunder_msg, loc_desc, is_fc_thunder, fc_msg, clear_time_info = res_alert[0], res_alert[1], res_alert[2], res_alert[3], res_alert[4], res_alert[5]
                     h_capes_12_alert = res_alert[8] if len(res_alert) >= 9 else []
-                    current_clear_time_info = clear_time_info
                     
                     if fc_enabled:
                         if is_fc_thunder and not is_lightning_forecast_risk:
@@ -2960,20 +2990,20 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             elif is_gpu_busy_with_python:
                 current_status_reason = f"🤖 AI利用中 (Python GPU: {gpu_util}%)"
             elif is_audio_active and state == 2:
-                current_status_reason = f"🎙️ 通話/音声ストリーム検知中 (スリープ保護)"
+                current_status_reason = "🎙️ 通話/音声ストリーム検知中 (スリープ保護)"
             elif speed >= high_net_limit:
                 current_status_reason = f"📡 ゲーム配信中 (高トラフィック: {speed:.1f} KB/s)"
             elif state == 2 and speed > normal_net_limit:
                 current_status_reason = f"🔄 パルス通信検知 ({speed:.1f} KB/s)"
             elif state == 2:
                 if gpu_util >= game_gpu_threshold:
-                    current_status_reason = f"🎮 ゲーム放置中 (スリープ待機)"
+                    current_status_reason = "🎮 ゲーム放置中 (スリープ待機)"
                 else:
-                    current_status_reason = f"💤 放置中 (スリープ待機)"
+                    current_status_reason = "💤 放置中 (スリープ待機)"
             elif state == 1:
-                current_status_reason = f"🔍 通信監視中 (低通信待機)"
+                current_status_reason = "🔍 通信監視中 (低通信待機)"
             else:
-                current_status_reason = f"💻 通常稼働中"
+                current_status_reason = "💻 通常稼働中"
 
             # グローバルステータスの更新
             current_state_num = state
@@ -2987,7 +3017,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 turn_off_monitor()
                 time.sleep(1.0) # 消灯時のシステムラグやマウスの微振動をやり過ごす
                 state = 2
-                monitor_off_input_time = get_last_input_time_raw()
                 last_mouse_x, last_mouse_y = get_mouse_position()
                 low_net_standby_start_time = None
                 continue
@@ -3050,7 +3079,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             turn_off_monitor()
                             time.sleep(1.0)
                             state = 2
-                            monitor_off_input_time = get_last_input_time_raw()
                             last_mouse_x, last_mouse_y = get_mouse_position()
                             low_net_standby_start_time = None
                             continue
@@ -3094,7 +3122,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         turn_off_monitor()
                         time.sleep(1.0) # 消灯時のシステムラグやマウスの微振動をやり過ごす
                         state = 2
-                        monitor_off_input_time = get_last_input_time_raw()
                         last_mouse_x, last_mouse_y = get_mouse_position()
                         low_net_standby_start_time = None # スタンバイ監視用タイマーを初期化
                 else:
@@ -3501,7 +3528,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             net_monitor.get_speed()
                              
                             # 復帰時の入力状態とマウス位置を上書き記録
-                            monitor_off_input_time = get_last_input_time_raw()
                             last_mouse_x, last_mouse_y = get_mouse_position()
                             
                             # 実際にどのくらいスリープしていたか（経過時間）を計算
