@@ -274,6 +274,36 @@ class TestWeatherReport(DualSleeperTestCase):
         self.assertIn("2600 J/kg", report)
 
 
+class TestLocalIpCache(DualSleeperTestCase):
+    def test_ttl_cache_and_copy_isolation(self):
+        AddrF = namedtuple("AddrF", ["address"])
+        calls = {"n": 0}
+
+        def fake_if_addrs():
+            calls["n"] += 1
+            return {"eth0": [AddrF("192.168.1.10"), AddrF("100.119.77.64")]}
+
+        orig = getattr(self.ds.psutil, "net_if_addrs", None)
+        if orig is None:
+            self.addCleanup(delattr, self.ds.psutil, "net_if_addrs")
+        else:
+            self.addCleanup(setattr, self.ds.psutil, "net_if_addrs", orig)
+        self.ds.psutil.net_if_addrs = fake_if_addrs
+        self.ds._LOCAL_IP_CACHE["ips"] = None
+        self.ds._LOCAL_IP_CACHE["time"] = 0.0
+
+        s1 = self.ds.get_local_ip_set()
+        self.assertIn("192.168.1.10", s1)
+        self.assertEqual(calls["n"], 1)
+        s1.add("9.9.9.9")  # 返却 set の改変がキャッシュを汚染しないこと
+        s2 = self.ds.get_local_ip_set()
+        self.assertEqual(calls["n"], 1)
+        self.assertNotIn("9.9.9.9", s2)
+        self.ds._LOCAL_IP_CACHE["time"] -= 31.0  # TTL 経過を再現
+        self.ds.get_local_ip_set()
+        self.assertEqual(calls["n"], 2)
+
+
 class TestNetworkMonitor(DualSleeperTestCase):
     def test_median_and_baseline(self):
         mon = self.ds.NetworkMonitor()

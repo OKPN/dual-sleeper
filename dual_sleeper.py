@@ -1239,8 +1239,16 @@ def get_gpu_status(protect_processes, min_vram_mb=500):
         
     return gpu_util, protect_active
 
+_LOCAL_IP_CACHE = {"ips": None, "time": 0.0}
+
 def get_local_ip_set():
-    """自PCが所有するすべてのIPアドレス（127.0.0.1、LAN IP、Tailscale IP等）を安全に動的取得します。"""
+    """自PCが所有するすべてのIPアドレス（127.0.0.1、LAN IP、Tailscale IP等）を安全に動的取得します。
+    psutil.net_if_addrs() が 1 回あたり約 7 ms と比較的高コストで毎イテレーション呼ばれるため、
+    30 秒間はキャッシュを返す。IP 構成の変更が反映されるまで最大 30 秒の遅延があるが、
+    陳腐化した除外リストは「寝かせない」側に倒れるため保護判定上の実害はない。"""
+    now = time.monotonic()
+    if _LOCAL_IP_CACHE["ips"] is not None and now - _LOCAL_IP_CACHE["time"] < 30.0:
+        return set(_LOCAL_IP_CACHE["ips"])
     ips = {"127.0.0.1", "0.0.0.0", "::1", "::", "*:*", "0.0.0.0:0", "localhost"}
     try:
         hostname = socket.gethostname()
@@ -1256,7 +1264,9 @@ def get_local_ip_set():
                     ips.add(clean_ip)
     except Exception:
         pass
-    return ips
+    _LOCAL_IP_CACHE["ips"] = ips
+    _LOCAL_IP_CACHE["time"] = now
+    return set(ips)
 
 def check_game_server_port(ports_input):
     """指定された1つまたは複数のポートに外部からのアクティブな接続が存在するか判定します（自PC自身からの接続は全自動で除外）。"""
