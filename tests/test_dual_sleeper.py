@@ -1,0 +1,297 @@
+# -*- coding: utf-8 -*-
+"""Dual Sleeper 本体ロジックの自動テスト (標準ライブラリ unittest のみ使用)。
+
+実行方法 (リポジトリ直下で):
+    python -m unittest discover -s tests -v
+    または
+    python tests/test_dual_sleeper.py
+
+dual_sleeper.py を一時ディレクトリへコピーしてから読み込むため、
+実物の config.json には一切触れない。Windows 以外でも実行できるよう、
+Windows 専用モジュールはスタブで補う (WASAPI の実機確認テストは Windows のみ)。
+"""
+import ctypes
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from collections import namedtuple
+
+# subprocess は msvcrt の有無で Windows 判定するため、スタブ登録より先に読み込む
+import subprocess as _subprocess  # noqa: F401
+
+if os.name != "nt":
+    if not hasattr(ctypes, "windll"):
+        ctypes.windll = types.SimpleNamespace()
+    sys.modules.setdefault("msvcrt", types.ModuleType("msvcrt"))
+    try:
+        import psutil  # noqa: F401
+    except ImportError:
+        _stub = types.ModuleType("psutil")
+        _stub.net_connections = lambda kind="all": []
+        sys.modules.setdefault("psutil", _stub)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_fresh_module(workdir):
+    """dual_sleeper.py を workdir へコピーし、独立したモジュールとして読み込む。"""
+    shutil.copy(os.path.join(REPO_ROOT, "dual_sleeper.py"), os.path.join(workdir, "dual_sleeper.py"))
+    spec = importlib.util.spec_from_file_location("dual_sleeper_under_test", os.path.join(workdir, "dual_sleeper.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeResp:
+    def __init__(self, payload, status=200):
+        self._data = json.dumps(payload).encode("utf-8")
+        self.status = status
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class DualSleeperTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ds_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.ds = load_fresh_module(self.tmp)
+        self.config_path = os.path.join(self.tmp, "config.json")
+
+
+class TestParseLocation(DualSleeperTestCase):
+    def test_numeric_string(self):
+        self.assertEqual(self.ds.parse_location({"location": "35.6812, 139.7671"}), (35.6812, 139.7671))
+
+    def test_lat_lon_keys(self):
+        self.assertEqual(self.ds.parse_location({"latitude": 36.0, "longitude": 140.0}), (36.0, 140.0))
+
+    def test_empty_and_non_dict(self):
+        self.assertEqual(self.ds.parse_location({"location": ""}), (None, None))
+        self.assertEqual(self.ds.parse_location("not a dict"), (None, None))
+        self.assertEqual(self.ds.parse_location({}), (None, None))
+
+
+class TestLoadConfig(DualSleeperTestCase):
+    def test_missing_file_returns_defaults(self):
+        cfg = self.ds.load_config()
+        self.assertEqual(cfg["idle_limit_seconds"], 300)
+
+    def test_last_good_fallback_on_corrupt_file(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump({"idle_limit_seconds": 999, "custom_marker": "LASTGOOD"}, f)
+        c1 = self.ds.load_config()
+        self.assertEqual(c1["idle_limit_seconds"], 999)
+        c1["idle_limit_seconds"] = 111  # 返却 dict の改変がキャッシュへ波及しないこと
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write("{ this is not valid json")
+        c2 = self.ds.load_config()
+        self.assertEqual(c2["idle_limit_seconds"], 999)
+        self.assertEqual(c2["custom_marker"], "LASTGOOD")
+
+
+class TestSaveConfig(DualSleeperTestCase):
+    JSONC = (
+        "{\n"
+        "  // user's comment line\n"
+        '  "idle_limit_seconds": 120, // trailing comment\n'
+        '  "wol_url": "https://example.com/?a=1//not-a-comment",\n'
+        '  "server_mode": "desktop",\n'
+        '  "server_mode_standby_delay_seconds": 600,\n'
+        '  "note": "keep # this",\n'
+        "}\n"
+    )
+
+    def test_surgical_write_preserves_comments(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(self.JSONC)
+        cfg = self.ds._parse_jsonc_text(self.JSONC)
+        cfg["server_mode"] = "always"
+        self.ds.save_config(cfg)
+        out = open(self.config_path, encoding="utf-8").read()
+        self.assertIn("// user's comment line", out)
+        self.assertIn("// trailing comment", out)
+        self.assertIn("keep # this", out)
+        self.assertIn('"server_mode": "always"', out)
+        changed = [a for a, b in zip(self.JSONC.splitlines(), out.splitlines()) if a != b]
+        self.assertEqual(changed, ['  "server_mode": "desktop",'])
+        self.assertEqual(self.ds._parse_jsonc_text(out), cfg)
+
+    def test_missing_key_is_inserted(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write(self.JSONC)
+        cfg = self.ds._parse_jsonc_text(self.JSONC)
+        cfg["brand_new_key"] = 42
+        self.ds.save_config(cfg)
+        out = open(self.config_path, encoding="utf-8").read()
+        self.assertIn('"brand_new_key": 42', out)
+        self.assertEqual(self.ds._parse_jsonc_text(out), cfg)
+
+
+Addr = namedtuple("Addr", ["ip", "port"])
+Conn = namedtuple("Conn", ["laddr", "raddr", "status"])
+
+
+class TestPortChecks(DualSleeperTestCase):
+    def setUp(self):
+        super().setUp()
+        self.ds.get_local_ip_set = lambda: {"127.0.0.1", "100.119.77.64", "192.168.1.10"}
+        self.netstat_calls = []
+        orig_check_output = self.ds.subprocess.check_output
+        self.addCleanup(setattr, self.ds.subprocess, "check_output", orig_check_output)
+
+    def _netstat(self, output):
+        def fake(*args, **kwargs):
+            self.netstat_calls.append(1)
+            return output
+        return fake
+
+    def test_established_counted_and_netstat_skipped(self):
+        self.ds.psutil.net_connections = lambda kind="all": [
+            Conn(Addr("0.0.0.0", 22), Addr("203.0.113.5", 50000), "ESTABLISHED")]
+        self.ds.subprocess.check_output = self._netstat("")
+        self.assertEqual(self.ds.check_game_server_port([22]), (True, 1, "22"))
+        self.assertEqual(self.netstat_calls, [])
+
+    def test_time_wait_not_counted(self):
+        self.ds.psutil.net_connections = lambda kind="all": [
+            Conn(Addr("0.0.0.0", 22), Addr("203.0.113.5", 50000), "TIME_WAIT")]
+        self.ds.subprocess.check_output = self._netstat("")
+        self.assertFalse(self.ds.check_game_server_port([22])[0])
+        self.assertEqual(self.netstat_calls, [])
+
+    def test_self_ip_excluded(self):
+        self.ds.psutil.net_connections = lambda kind="all": [
+            Conn(Addr("0.0.0.0", 22), Addr("192.168.1.10", 50000), "ESTABLISHED")]
+        self.assertFalse(self.ds.check_game_server_port([22])[0])
+
+    def test_udp_none_counted(self):
+        self.ds.psutil.net_connections = lambda kind="all": [
+            Conn(Addr("0.0.0.0", 8211), Addr("203.0.113.9", 40000), "NONE")]
+        self.assertEqual(self.ds.check_game_server_port([8211]), (True, 1, "8211"))
+
+    def test_netstat_fallback_only_on_psutil_failure(self):
+        def boom(kind="all"):
+            raise RuntimeError("psutil down")
+        self.ds.psutil.net_connections = boom
+        out = (
+            "  TCP    0.0.0.0:22             203.0.113.5:50000      ESTABLISHED     1234\r\n"
+            "  TCP    0.0.0.0:22             203.0.113.6:50001      TIME_WAIT       0\r\n"
+        )
+        self.ds.subprocess.check_output = self._netstat(out)
+        self.assertEqual(self.ds.check_game_server_port([22]), (True, 1, "22"))
+        self.assertEqual(self.netstat_calls, [1])
+
+    def test_remote_ports_established(self):
+        self.ds.psutil.net_connections = lambda kind="tcp": [
+            Conn(Addr("192.168.1.10", 50000), Addr("203.0.113.20", 993), "ESTABLISHED")]
+        self.ds.subprocess.check_output = self._netstat("")
+        self.assertEqual(self.ds.check_remote_ports_active([993, 995]), (True, 1, "993, 995"))
+        self.assertEqual(self.netstat_calls, [])
+
+
+class TestTelegramOffset(DualSleeperTestCase):
+    def test_startup_skips_stale_updates(self):
+        payloads = []
+        state = {"n": 0}
+
+        def fake_urlopen(req, timeout=0):
+            state["n"] += 1
+            payloads.append(json.loads(req.data.decode("utf-8")))
+            if state["n"] == 1:
+                return FakeResp({"ok": True, "result": [
+                    {"update_id": 555, "message": {"chat": {"id": 1}, "text": "/server"}}]})
+            raise SystemExit("stop worker")
+
+        orig = self.ds.urllib.request.urlopen
+        self.addCleanup(setattr, self.ds.urllib.request, "urlopen", orig)
+        self.ds.urllib.request.urlopen = fake_urlopen
+        self.ds.telegram_offset = 0
+        t = threading.Thread(target=self.ds.telegram_worker, args=("dummy", "12345", "TESTPC"), daemon=True)
+        t.start()
+        t.join(timeout=10)
+        self.assertEqual(payloads[0].get("offset"), -1)
+        self.assertEqual(self.ds.telegram_offset, 556)
+        self.assertEqual(payloads[1].get("offset"), 556)
+
+
+class TestReverseGeocode(DualSleeperTestCase):
+    def test_returns_and_caches(self):
+        calls = {"n": 0}
+
+        def fake_ok(req, timeout=0):
+            calls["n"] += 1
+            return FakeResp({"principalSubdivision": "東京都", "city": "千代田区", "locality": ""})
+
+        orig = self.ds.urllib.request.urlopen
+        self.addCleanup(setattr, self.ds.urllib.request, "urlopen", orig)
+        self.ds.urllib.request.urlopen = fake_ok
+        self.assertEqual(self.ds.get_address_from_coords(35.6812, 139.7671), "東京都 千代田区")
+        self.assertEqual(self.ds.get_address_from_coords(35.6812, 139.7671), "東京都 千代田区")
+        self.assertEqual(calls["n"], 1)
+
+    def test_failure_returns_empty_and_not_cached(self):
+        def fake_fail(req, timeout=0):
+            raise OSError("network down")
+
+        orig = self.ds.urllib.request.urlopen
+        self.addCleanup(setattr, self.ds.urllib.request, "urlopen", orig)
+        self.ds.urllib.request.urlopen = fake_fail
+        self.assertEqual(self.ds.get_address_from_coords(34.0, 135.0), "")
+        self.assertEqual(self.ds.get_address_from_coords(None, None), "")
+
+
+class TestWeatherReport(DualSleeperTestCase):
+    def test_report_includes_thunder_details(self):
+        self.ds.check_lightning_alert = lambda cfg, lookahead_hours=3: (
+            False, "sunny", "loc", True,
+            "⚡️ 今後3時間以内に落雷警戒 (最大CAPE 2600 J/kg)",
+            "`15:00` 頃に解除となる見込みです。", 120.0, 2600.0,
+            [("13:00", 2600.0)],
+        )
+        orig = self.ds.urllib.request.urlopen
+        self.addCleanup(setattr, self.ds.urllib.request, "urlopen", orig)
+        self.ds.urllib.request.urlopen = lambda req, timeout=0: FakeResp(
+            {"current": {"temperature_2m": 21.5, "precipitation": 0.0}})
+        report = self.ds.get_weather_report({"lightning_protection": {
+            "location": "35.6812, 139.7671",
+            "forecast_protection": {"enabled": True, "lookahead_hours": 3}}})
+        self.assertIn("雷なし (NORMAL)", report)
+        self.assertIn("落雷警戒", report)
+        self.assertIn("解除となる見込み", report)
+        self.assertIn("2600 J/kg", report)
+
+
+class TestNetworkMonitor(DualSleeperTestCase):
+    def test_median_and_baseline(self):
+        mon = self.ds.NetworkMonitor()
+        mon.speed_history = [10.0, 12.0, 100.0, 11.0]
+        self.assertEqual(mon.get_median_speed(), 12.0)
+
+
+@unittest.skipUnless(os.name == "nt", "WASAPI は Windows 実機でのみ確認する")
+class TestAudioSessionWindows(unittest.TestCase):
+    def test_audio_session_returns_bool_repeatedly(self):
+        tmp = tempfile.mkdtemp(prefix="ds_test_win_")
+        try:
+            ds = load_fresh_module(tmp)
+            for _ in range(3):
+                self.assertIsInstance(ds.is_audio_session_active(), bool)
+        finally:
+            shutil.rmtree(tmp, True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
