@@ -19,6 +19,7 @@ import base64
 import atexit
 import signal
 import re
+import copy
 
 # ==============================================================================
 # 電源プロファイル (Power Scheme) 管理用グローバル変数 ＆ 排他制御ロック
@@ -684,33 +685,6 @@ def send_notifications(config, message, is_weather_alert=False, weather_title=No
     if desktop_setting == "all" or (desktop_setting == "weather_only" and is_weather_alert):
         title = weather_title if weather_title else ("⚡️ 気象・落雷アラート" if is_weather_alert else "💤 Dual Sleeper 通知")
         send_windows_desktop_notification(title, message)
-
-def parse_location(lightning_cfg):
-    """
-    lightning_protection 設定辞書から (latitude, longitude) を解析して返します。
-    "location": "35.6812, 139.7671" のような Google マップからの全コピー文字列をパースします。
-    """
-    if not isinstance(lightning_cfg, dict):
-        return None, None
-        
-    loc = lightning_cfg.get("location", "")
-    if loc and isinstance(loc, str):
-        parts = [p.strip() for p in loc.replace(",", " ").split() if p.strip()]
-        if len(parts) >= 2:
-            try:
-                return float(parts[0]), float(parts[1])
-            except ValueError:
-                pass
-                
-    lat = lightning_cfg.get("latitude")
-    lon = lightning_cfg.get("longitude")
-    if lat is not None and lon is not None:
-        try:
-            return float(lat), float(lon)
-        except (ValueError, TypeError):
-            pass
-            
-    return None, None
 
 def get_auto_hibernate_mode(lightning_cfg):
     """
@@ -1468,8 +1442,11 @@ def disable_quick_edit():
     except Exception:
         pass
 
+_LAST_GOOD_CONFIG = None  # load_config が最後に成功した設定 (読込失敗時の継続使用)
+
 def load_config():
     """設定ファイルを読み込みます。存在しない場合はデフォルト値を返します。"""
+    global _LAST_GOOD_CONFIG
     default_config = {
         "idle_limit_seconds": 300,
         "network_check_duration_seconds": 30,
@@ -1577,8 +1554,12 @@ def load_config():
             for key, val in default_config.items():
                 if key not in config:
                     config[key] = val
+            _LAST_GOOD_CONFIG = copy.deepcopy(config)  # 成功した設定を保持 (次回の読込失敗に備える)
             return config
         except Exception as e:
+            if _LAST_GOOD_CONFIG is not None:
+                print(f"設定ファイルの読み込みに失敗しました。前回成功した設定を継続使用します。エラー: {e}")
+                return copy.deepcopy(_LAST_GOOD_CONFIG)
             print(f"設定ファイルの読み込みに失敗しました。デフォルト値を使用します。エラー: {e}")
     return default_config
 
@@ -1902,6 +1883,17 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         else:
                             reply_text = f"❌ **[{pc_name}]** 無効なモードです。`off`, `desktop`, `always` から選択するか、`server` とだけ送信して切り替えてください。"
                     
+                    # 3.5 雷警報への即応ハンドリング (警報通知で案内している「1」/「h」単独返信)
+                    #     警報発令中・予報警戒中のみ有効。通常時の誤入力では予約しない
+                    elif cmd in ("1", "h") and (lightning_alert_active or is_lightning_forecast_risk):
+                        with state_lock:
+                            force_power_mode = "hibernate"
+                        reply_text = (
+                            f"⚡ **[{pc_name}] 休止状態（ハイバネート）予約を受け付けました**\n"
+                            f"落雷警報への応答として、電源予約を `強制休止状態 (ハイバネート)` に設定しました。"
+                        )
+                        print(f"\n{get_timestamp()} [リモート予約] Telegramの即応返信 ({cmd}) により休止状態を予約しました。")
+
                     # 4. weather コマンドのハンドリング
                     elif cmd in ("/weather", "weather", "tenki", "/tenki"):
                         config_tmp = load_config()
@@ -3229,6 +3221,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 # グローバル割り込み受付フラグの初期化
                                 is_sleep_pending = True
                                 telegram_extend_request = False
+                                protect_recheck_last = 0.0
+                                protect_detail = ""
                                 
                                 while time.time() - start_pending_time < pending_sec:
                                     # 1. 物理デバイスでの操作検知
@@ -3242,6 +3236,33 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     if telegram_extend_request:
                                         canceled = True
                                         cancel_reason = "telegram"
+                                        break
+
+                                    # 3. 保護条件の再評価 (5秒間隔): 予告開始後に発生した接続・処理もスリープを止める
+                                    if time.monotonic() - protect_recheck_last >= 5.0:
+                                        protect_recheck_last = time.monotonic()
+                                        try:
+                                            _gs_cfg_p = config.get("game_server_protection", {})
+                                            _gs_en_p = isinstance(_gs_cfg_p, dict) and _gs_cfg_p.get("enabled", False)
+                                            _gs_in_p = _gs_cfg_p.get("ports", _gs_cfg_p.get("port", 8211)) if isinstance(_gs_cfg_p, dict) else 8211
+                                            _has_gs_p, _, _ = check_game_server_port(_gs_in_p) if _gs_en_p else (False, 0, "")
+                                            _gpu_p, _gpu_act_p = get_gpu_status(config.get("gpu_protect_processes", []), min_vram_mb=config.get("gpu_protect_min_vram_mb", 500))
+                                            _gpu_busy_p = (config.get("gpu_limit_percent", 0) > 0 and _gpu_p >= config.get("gpu_limit_percent", 0) and _gpu_act_p)
+                                            if _has_gs_p:
+                                                protect_detail = "ゲームサーバ/リモート接続 (ポート保護)"
+                                            elif _gpu_busy_p:
+                                                protect_detail = f"AI利用 (Python GPU: {_gpu_p}%)"
+                                            elif is_downloading_active(downloads_dir):
+                                                protect_detail = "ファイルダウンロード"
+                                            elif is_audio_session_active():
+                                                protect_detail = "通話/音声ストリーム"
+                                            else:
+                                                protect_detail = ""
+                                        except Exception:
+                                            protect_detail = ""
+                                    if protect_detail:
+                                        canceled = True
+                                        cancel_reason = "protection"
                                         break
                                         
                                     time.sleep(0.5) # 0.5秒おきに操作チェック
@@ -3261,6 +3282,15 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         has_sent_10min_warning = False
                                         # 割り込み要求フラグのクリア
                                         telegram_extend_request = False
+                                        continue
+                                    elif cancel_reason == "protection":
+                                        # 保護条件によるキャンセル：消灯を維持し、待機タイマーだけリセット (次周回で通常判定に合流)
+                                        print(f"\n{get_timestamp()} [キャンセル] 猶予期間中に保護条件 ({protect_detail}) を検知したため、スリープを中止しました。モニター消灯状態は維持されます。")
+                                        state = 2 # 消灯を維持
+                                        low_net_standby_start_time = time.monotonic() # タイマーのリセット
+                                        is_retrying = False
+                                        retry_start_time = None
+                                        has_sent_10min_warning = False
                                         continue
                                     else:
                                         # 物理デバイス操作によるキャンセル：通常画面に復帰
