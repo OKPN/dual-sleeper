@@ -1251,10 +1251,16 @@ def check_game_server_port(ports_input):
     my_ips = get_local_ip_set()
 
     # 1. psutil によるソケット検査 (TCP/UDP)
+    #    TCP は ESTABLISHED のみを実接続と数える (TIME_WAIT 等の残骸は数えない)。
+    #    UDP に接続状態の概念はないため、状態 NONE のソケットは従来どおり数える。
+    psutil_completed = False
     try:
         conns = psutil.net_connections(kind='all')
         for c in conns:
             if c.laddr and c.laddr.port in target_ports:
+                conn_status = getattr(c, "status", None)
+                if conn_status not in (None, "ESTABLISHED", "NONE"):
+                    continue
                 r_ip = None
                 if c.raddr and hasattr(c.raddr, 'ip'):
                     r_ip = str(c.raddr.ip)
@@ -1265,30 +1271,35 @@ def check_game_server_port(ports_input):
                     clean_r_ip = r_ip.split('%')[0].strip()
                     if clean_r_ip not in my_ips:
                         active_count += 1
+        psutil_completed = True
         if active_count > 0:
             return True, active_count, ports_str
     except Exception:
         pass
 
-    # 2. netstat -ano の頑丈なCP932/Shift-JISエンコーディング解析 (自PC所有IPを動的除外 ➔ 外部接続のみカウント)
-    try:
-        output = subprocess.check_output("netstat -ano", shell=True, text=True, encoding='cp932', errors='ignore')
-        for line in output.splitlines():
-            parts = line.split()
-            if len(parts) >= 3:
-                local_addr = parts[1]
-                foreign_addr = parts[2]
-                for p_num in target_ports:
-                    # ローカルポート判定 (:2283 や :8211 など)
-                    if local_addr.endswith(f":{p_num}") or f":{p_num} " in f"{local_addr} ":
-                        if foreign_addr:
-                            f_ip = foreign_addr.rsplit(':', 1)[0].replace('[', '').replace(']', '').strip()
-                            if f_ip not in my_ips and not any(foreign_addr.startswith(prefix) for prefix in ("127.0.0.1", "0.0.0.0", "[::]", "*:*", "0.0.0.0:0")):
-                                active_count += 1
-        if active_count > 0:
-            return True, active_count, ports_str
-    except Exception:
-        pass
+    # 2. netstat -ano フォールバック (psutil が例外で失敗した場合のみ実行。TCP は ESTABLISHED のみ数える)
+    if not psutil_completed:
+        try:
+            output = subprocess.check_output("netstat -ano", shell=True, text=True, encoding='cp932', errors='ignore')
+            for line in output.splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    proto = parts[0].upper()
+                    if proto == "TCP" and (len(parts) < 4 or parts[3].upper() != "ESTABLISHED"):
+                        continue
+                    local_addr = parts[1]
+                    foreign_addr = parts[2]
+                    for p_num in target_ports:
+                        # ローカルポート判定 (:2283 や :8211 など)
+                        if local_addr.endswith(f":{p_num}") or f":{p_num} " in f"{local_addr} ":
+                            if foreign_addr:
+                                f_ip = foreign_addr.rsplit(':', 1)[0].replace('[', '').replace(']', '').strip()
+                                if f_ip not in my_ips and not any(foreign_addr.startswith(prefix) for prefix in ("127.0.0.1", "0.0.0.0", "[::]", "*:*", "0.0.0.0:0")):
+                                    active_count += 1
+            if active_count > 0:
+                return True, active_count, ports_str
+        except Exception:
+            pass
 
     return False, 0, ports_str
 
@@ -1318,6 +1329,7 @@ def check_remote_ports_active(ports_input):
     active_count = 0
 
     # 1. psutil によるソケット検査 (TCP)
+    psutil_completed = False
     try:
         conns = psutil.net_connections(kind='tcp')
         for c in conns:
@@ -1329,26 +1341,28 @@ def check_remote_ports_active(ports_input):
                     r_port = c.raddr[1]
                 if r_port in target_ports:
                     active_count += 1
+        psutil_completed = True
         if active_count > 0:
             return True, active_count, ports_str
     except Exception:
         pass
 
-    # 2. netstat -ano のフォールバック解析
-    try:
-        output = subprocess.check_output("netstat -ano", shell=True, text=True, encoding='cp932', errors='ignore')
-        for line in output.splitlines():
-            if "ESTABLISHED" in line.upper():
-                parts = line.split()
-                if len(parts) >= 3:
-                    foreign_addr = parts[2]
-                    for p_num in target_ports:
-                        if foreign_addr.endswith(f":{p_num}"):
-                            active_count += 1
-        if active_count > 0:
-            return True, active_count, ports_str
-    except Exception:
-        pass
+    # 2. netstat -ano のフォールバック解析 (psutil が例外で失敗した場合のみ実行)
+    if not psutil_completed:
+        try:
+            output = subprocess.check_output("netstat -ano", shell=True, text=True, encoding='cp932', errors='ignore')
+            for line in output.splitlines():
+                if "ESTABLISHED" in line.upper():
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        foreign_addr = parts[2]
+                        for p_num in target_ports:
+                            if foreign_addr.endswith(f":{p_num}"):
+                                active_count += 1
+            if active_count > 0:
+                return True, active_count, ports_str
+        except Exception:
+            pass
 
     return False, 0, ports_str
 
@@ -1563,10 +1577,164 @@ def load_config():
             print(f"設定ファイルの読み込みに失敗しました。デフォルト値を使用します。エラー: {e}")
     return default_config
 
+def _parse_jsonc_text(text):
+    """load_config と同じ寛容さで JSONC テキストを dict として読み取る (失敗時は例外)。"""
+    clean_lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("#"):
+            continue
+        in_string = False
+        clean_chars = []
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == '"' and (i == 0 or line[i-1] != '\\'):
+                in_string = not in_string
+            elif not in_string and line[i:i+2] == "//":
+                break
+            elif not in_string and ch == '#':
+                break
+            clean_chars.append(ch)
+            i += 1
+        clean_lines.append("".join(clean_chars))
+    content = "".join(clean_lines)
+    content = re.sub(r',(\s*[}\]])', r'\1', content)
+    return json.loads(content)
+
+def _replace_top_level_json_value(text, key, new_value_json):
+    """JSON/JSONC テキストのトップレベル (深さ1) にある key の値だけを置換したテキストを返す。
+    文字列リテラルとコメントを正しく読み飛ばすため、コメント・整形・他のキーは一切変更されない。
+    キーが見つからない場合は None を返す。"""
+    n = len(text)
+    i = 0
+    depth = 0
+
+    def skip_ws_comments(pos):
+        while pos < n:
+            if text[pos] in " \t\r\n":
+                pos += 1
+            elif text.startswith("//", pos):
+                nl = text.find("\n", pos)
+                pos = n if nl < 0 else nl + 1
+            elif text[pos] == "#":
+                nl = text.find("\n", pos)
+                pos = n if nl < 0 else nl + 1
+            else:
+                break
+        return pos
+
+    def scan_string(pos):
+        # pos は開始クォート位置。終了クォートの次の位置を返す
+        pos += 1
+        while pos < n:
+            ch = text[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == '"':
+                return pos + 1
+            pos += 1
+        return n
+
+    def scan_value_end(pos):
+        # 値の開始位置から、その値の直後の位置を返す
+        pos = skip_ws_comments(pos)
+        if pos >= n:
+            return pos
+        ch = text[pos]
+        if ch == '"':
+            return scan_string(pos)
+        if ch in "{[":
+            open_ch = ch
+            close_ch = "}" if ch == "{" else "]"
+            d = 0
+            p = pos
+            while p < n:
+                c2 = text[p]
+                if c2 == '"':
+                    p = scan_string(p)
+                    continue
+                if text.startswith("//", p) or c2 == "#":
+                    p = skip_ws_comments(p)
+                    continue
+                if c2 == open_ch:
+                    d += 1
+                elif c2 == close_ch:
+                    d -= 1
+                    if d == 0:
+                        return p + 1
+                p += 1
+            return n
+        # 数値・true・false・null 等のリテラル
+        p = pos
+        while p < n and text[p] not in ",}] \t\r\n":
+            p += 1
+        return p
+
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            str_start = i
+            str_end = scan_string(i)
+            if depth == 1:
+                try:
+                    token = json.loads(text[str_start:str_end])
+                except Exception:
+                    token = None
+                if token == key:
+                    colon = skip_ws_comments(str_end)
+                    if colon < n and text[colon] == ":":
+                        v_start = skip_ws_comments(colon + 1)
+                        v_end = scan_value_end(v_start)
+                        return text[:v_start] + new_value_json + text[v_end:]
+            i = str_end
+            continue
+        if text.startswith("//", i) or ch == "#":
+            i = skip_ws_comments(i)
+            continue
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        i += 1
+    return None
+
 def save_config(config):
-    """設定オブジェクトを config.json に上書き保存（永続化）します。"""
+    """設定を config.json に保存（永続化）します。
+    既存ファイルがある場合は、内容が変わったトップレベルキーだけをテキスト置換し、
+    コメントや整形を保持する。置換できない場合のみ、従来どおり JSON 全体を書き出す。"""
     config_path = os.path.join(os.path.dirname(__file__), "config.json")
     try:
+        if isinstance(config, dict) and os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                original_text = f.read()
+            existing = _parse_jsonc_text(original_text)
+            if isinstance(existing, dict):
+                changed = [k for k, v in config.items() if k not in existing or existing[k] != v]
+                new_text = original_text
+                applied = True
+                for key in changed:
+                    val_json = json.dumps(config[key], ensure_ascii=False)
+                    if key in existing:
+                        replaced = _replace_top_level_json_value(new_text, key, val_json)
+                        if replaced is None:
+                            applied = False
+                            break
+                        new_text = replaced
+                    else:
+                        # ファイルに無いキーは先頭ブレース直後へ挿入する
+                        brace = new_text.find("{")
+                        if brace < 0:
+                            applied = False
+                            break
+                        rest = new_text[brace + 1:].lstrip()
+                        comma = "" if rest.startswith("}") else ","
+                        new_text = new_text[:brace + 1] + f"\n  {json.dumps(key)}: {val_json}{comma}" + new_text[brace + 1:]
+                if applied and _parse_jsonc_text(new_text) == config:
+                    with open(config_path, "w", encoding="utf-8") as f:
+                        f.write(new_text)
+                    return
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
     except Exception as e:
@@ -1616,11 +1784,12 @@ def telegram_worker(bot_token, chat_id, pc_name):
     print(f"{get_timestamp()} [システム] Telegramリモート受信スレッドを起動しました。(ロングポーリング監視)")
     
     # 起動時の古い過去ログを処理しないよう、最新のupdate_idを取得してoffsetを初期化
+    # (offset=-1 は最新1件だけを返す。limit:1 は未確認キューの最古を返すため使わない)
     try:
         url = f"https://api.telegram.org/bot{bot_token}/getUpdates"
         req = urllib.request.Request(
             url,
-            data=json.dumps({"limit": 1, "timeout": 0}).encode("utf-8"),
+            data=json.dumps({"offset": -1, "timeout": 0}).encode("utf-8"),
             headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=10) as response:
