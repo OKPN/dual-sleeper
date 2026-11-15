@@ -1411,6 +1411,95 @@ def check_remote_ports_active(ports_input):
 
     return False, 0, ports_str
 
+_WSL_SSH_CACHE = {"time": 0.0, "valid": False, "active": False, "count": 0}
+
+def _parse_ss_established(output, target_port):
+    """`ss -tn` の出力から、対象ローカルポートへの外部 ESTABLISHED セッション数を数えます (純粋関数)。
+    state フィルタ付きの ss 出力には State 列が無く (Recv-Q 始まり・4フィールド)、
+    フィルタなしでは State 列が付く (5フィールド) ため、両形式に対応する。
+    相手IPがループバックの行は数えない (Windows SSH からの踏み台接続はポート22側で既に保護されるため)。"""
+    count = 0
+    if not output:
+        return 0
+    for line in output.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0][0].isdigit():
+            # State 列なし: Recv-Q Send-Q Local Peer
+            if len(parts) < 4:
+                continue
+            local_addr, peer_addr = parts[2], parts[3]
+        else:
+            # State 列あり: State Recv-Q Send-Q Local Peer
+            if len(parts) < 5:
+                continue
+            if parts[0] not in ("ESTAB", "ESTABLISHED"):
+                continue
+            local_addr, peer_addr = parts[3], parts[4]
+        if local_addr.rsplit(":", 1)[-1] != str(target_port):
+            continue
+        peer_ip = peer_addr.rsplit(":", 1)[0].strip("[]").split("%")[0]
+        if peer_ip in ("127.0.0.1", "::1"):
+            continue
+        count += 1
+    return count
+
+def _query_wsl_ss_output(distro):
+    """WSL ディストロ内の `ss -tn state established` 出力を wsl.exe 経由で取得します。
+    ディストロが起動していない場合は None を返す (問い合わせ自体でディストロを起動してしまう
+    副作用を避けるため、先に `wsl.exe --list --running` で起動中であることを確認する)。失敗時も None。"""
+    if os.name != "nt":
+        return None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        listed = subprocess.run(["wsl.exe", "--list", "--running"], capture_output=True, timeout=10, creationflags=flags)
+        raw = listed.stdout or b""
+        running_text = raw.decode("utf-16le", errors="ignore")
+        if distro not in running_text:
+            running_text = raw.decode(errors="ignore")
+        if distro not in running_text:
+            return None
+        result = subprocess.run(["wsl.exe", "-d", distro, "--", "ss", "-tn", "state", "established"],
+                                capture_output=True, timeout=10, creationflags=flags)
+        return (result.stdout or b"").decode(errors="ignore")
+    except Exception:
+        return None
+
+def check_wsl_ssh_active(wsl_cfg, force=False):
+    """WSL ディストロの sshd への外部セッションが確立しているか判定します。
+    mirrored networking 越しの WSL 接続は Windows の TCP テーブルに一切現れないため
+    check_game_server_port では検知できず、ディストロ自身の ss を読むこの判定が唯一の経路。
+    wsl.exe 起動コスト (実測: ガード+問い合わせで約136 ms) を避けるため、結果は
+    poll_interval_seconds (既定60秒) の間キャッシュする (force=True で再問い合わせ)。
+    陳腐化した肯定的結果は「寝かせない」側に倒れるため、保護判定上の実害はない。
+    戻り値: (active: bool, count: int)"""
+    if not isinstance(wsl_cfg, dict) or not wsl_cfg.get("enabled", False):
+        return False, 0
+    distro = str(wsl_cfg.get("distro", "Ubuntu-Server-24.04"))
+    try:
+        port = int(wsl_cfg.get("port", 2222))
+    except (TypeError, ValueError):
+        port = 2222
+    try:
+        interval = float(wsl_cfg.get("poll_interval_seconds", 60))
+    except (TypeError, ValueError):
+        interval = 60.0
+    interval = max(5.0, interval)
+
+    now = time.monotonic()
+    if not force and _WSL_SSH_CACHE["valid"] and now - _WSL_SSH_CACHE["time"] < interval:
+        return _WSL_SSH_CACHE["active"], _WSL_SSH_CACHE["count"]
+
+    output = _query_wsl_ss_output(distro)
+    count = _parse_ss_established(output, port) if output is not None else 0
+    active = count > 0
+    _WSL_SSH_CACHE["time"] = now
+    _WSL_SSH_CACHE["valid"] = True
+    _WSL_SSH_CACHE["active"] = active
+    _WSL_SSH_CACHE["count"] = count
+    return active, count
+
 class NetworkMonitor:
     def __init__(self):
         self.last_io_by_nic = self._get_filtered_io()
@@ -1553,6 +1642,12 @@ def load_config():
         "game_server_protection": {
             "enabled": False,
             "port": 8211
+        },
+        "wsl_ssh_protection": {
+            "enabled": False,
+            "distro": "Ubuntu-Server-24.04",
+            "port": 2222,
+            "poll_interval_seconds": 60
         },
         "wol_url": "",
         "lightning_protection": {
@@ -2040,6 +2135,13 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         else:
                             game_srv_str = "オフ"
 
+                        wsl_cfg_s = config_tmp.get("wsl_ssh_protection", {})
+                        if isinstance(wsl_cfg_s, dict) and wsl_cfg_s.get("enabled", False):
+                            has_wsl_s, wsl_c_s = check_wsl_ssh_active(wsl_cfg_s)
+                            wsl_srv_str = f"🐧 接続あり ({wsl_c_s}件)" if has_wsl_s else "💤 接続なし"
+                        else:
+                            wsl_srv_str = "オフ"
+
                         reply_text = (
                             f"📊 **[{pc_name}] 現在のステータス**\n"
                             f"·状態: {state_str}\n"
@@ -2051,6 +2153,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             f"·{rem_label}: {rem_time_str}\n"
                             f"·GPU使用率: {current_gpu_util} %\n"
                             f"·ゲームサーバ保護: `{game_srv_str}`\n"
+                            f"·WSL SSH保護: `{wsl_srv_str}`\n"
                             f"·落雷: `{lightning_status_str}`\n"
                             f"·強制点灯: `{media_str}`\n"
                             f"·電源予約: `{mode_str}`\n"
@@ -2298,6 +2401,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     gs_desc = f"有効 (対象ポート: {gs_ports_str} | 接続中はスリープ絶対無効)" if gs_enabled else "無効 (初期無効)"
     print(f"  ・ゲームサーバ保護    : {gs_desc}")
     
+    wsl_cfg_boot = config.get("wsl_ssh_protection", {})
+    wsl_enabled_boot = isinstance(wsl_cfg_boot, dict) and wsl_cfg_boot.get("enabled", False)
+    wsl_desc = f"有効 (ディストロ: {wsl_cfg_boot.get('distro', 'Ubuntu-Server-24.04')} / ポート: {wsl_cfg_boot.get('port', 2222)} | 接続中はスリープ絶対無効)" if wsl_enabled_boot else "無効"
+    print(f"  ・WSL SSH保護        : {wsl_desc}")
+    
     # 点灯延長対象タイトルの出力
     keep_awake_kw = config.get("keep_awake_window_titles", [])
     if keep_awake_kw:
@@ -2378,6 +2486,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     timed_port_first_active_time = None
     timed_port_notified_expired = False
     last_game_server_active_time = 0.0
+    last_protection_source = "game"
     
     # 大容量ダウンロード / 高通信完了通知用変数
     high_net_session_start_time = None
@@ -3172,10 +3281,17 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     gs_port_input = gs_cfg.get("ports", gs_cfg.get("port", 8211)) if isinstance(gs_cfg, dict) else 8211
                     has_game_player, p_count, p_ports_str = check_game_server_port(gs_port_input) if gs_enabled else (False, 0, "")
 
-                    if gs_enabled and has_game_player:
-                        last_game_server_active_time = time.monotonic()
+                    # WSL SSH 保護 (Windows の TCP テーブルに WSL 接続は現れないため、ディストロ内の ss で判定)
+                    wsl_cfg = config.get("wsl_ssh_protection", {})
+                    wsl_enabled = isinstance(wsl_cfg, dict) and wsl_cfg.get("enabled", False)
+                    has_wsl_ssh, wsl_ssh_count = check_wsl_ssh_active(wsl_cfg) if wsl_enabled else (False, 0)
 
-                    is_gs_latched = gs_enabled and (has_game_player or (time.monotonic() - last_game_server_active_time < 60.0))
+                    if (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh):
+                        last_game_server_active_time = time.monotonic()
+                        last_protection_source = "wsl" if (has_wsl_ssh and not has_game_player) else "game"
+
+                    is_gs_latched = (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh) or \
+                        ((gs_enabled or wsl_enabled) and (time.monotonic() - last_game_server_active_time < 60.0))
 
                     margin_kbs = config.get("dynamic_network_margin_kbs", 20.0)
                     base_sp = net_monitor.get_baseline_speed()
@@ -3210,10 +3326,13 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     # 消灯中に「ゲームサーバープレイヤー接続」「持続通信（3秒以上）」または「WASAPI オーディオストリーム（通話等）」を検知した場合
                     if is_gs_latched or is_net_busy or is_audio_active:
                         if is_gs_latched:
-                            # ゲームサーバーへのプレイヤー接続中：スリープ絶対無効化・タイマー即時リセット
+                            # 保護セッション接続中：スリープ絶対無効化・タイマー即時リセット
                             if low_net_standby_start_time is not None:
-                                p_disp_count = max(1, p_count)
-                                print(f"\n{get_timestamp()} [タイマーリセット] 🎮 ゲームサーバー接続中 (ポート: {p_ports_str} / 接続数 {p_disp_count}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
+                                if last_protection_source == "wsl" and not has_game_player:
+                                    print(f"\n{get_timestamp()} [タイマーリセット] 🐧 WSL SSHセッション (接続数 {max(1, wsl_ssh_count)}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
+                                else:
+                                    p_disp_count = max(1, p_count)
+                                    print(f"\n{get_timestamp()} [タイマーリセット] 🎮 ゲームサーバー接続中 (ポート: {p_ports_str} / 接続数 {p_disp_count}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
                             low_net_standby_start_time = time.monotonic()
                             restore_original_power_scheme()
                             high_net_continue_start_time = None
@@ -3428,6 +3547,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 is_sleep_pending = True
                                 telegram_extend_request = False
                                 protect_recheck_last = 0.0
+                                protect_recheck_first = True
                                 protect_detail = ""
                                 
                                 while time.time() - start_pending_time < pending_sec:
@@ -3452,10 +3572,16 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                             _gs_en_p = isinstance(_gs_cfg_p, dict) and _gs_cfg_p.get("enabled", False)
                                             _gs_in_p = _gs_cfg_p.get("ports", _gs_cfg_p.get("port", 8211)) if isinstance(_gs_cfg_p, dict) else 8211
                                             _has_gs_p, _, _ = check_game_server_port(_gs_in_p) if _gs_en_p else (False, 0, "")
+                                            _wsl_cfg_p = config.get("wsl_ssh_protection", {})
+                                            _wsl_en_p = isinstance(_wsl_cfg_p, dict) and _wsl_cfg_p.get("enabled", False)
+                                            _has_wsl_p, _wsl_c_p = check_wsl_ssh_active(_wsl_cfg_p, force=protect_recheck_first) if _wsl_en_p else (False, 0)
+                                            protect_recheck_first = False
                                             _gpu_p, _gpu_act_p = get_gpu_status(config.get("gpu_protect_processes", []), min_vram_mb=config.get("gpu_protect_min_vram_mb", 500))
                                             _gpu_busy_p = (config.get("gpu_limit_percent", 0) > 0 and _gpu_p >= config.get("gpu_limit_percent", 0) and _gpu_act_p)
                                             if _has_gs_p:
                                                 protect_detail = "ゲームサーバ/リモート接続 (ポート保護)"
+                                            elif _has_wsl_p:
+                                                protect_detail = "WSL SSHセッション (リモート接続)"
                                             elif _gpu_busy_p:
                                                 protect_detail = f"AI利用 (Python GPU: {_gpu_p}%)"
                                             elif is_downloading_active(downloads_dir):
