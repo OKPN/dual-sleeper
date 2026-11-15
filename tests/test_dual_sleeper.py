@@ -323,5 +323,92 @@ class TestAudioSessionWindows(unittest.TestCase):
             shutil.rmtree(tmp, True)
 
 
+class TestParseSsEstablished(DualSleeperTestCase):
+    # 2026-11-15 に host01 の檻で実測した `ss -tn state established` 出力 (State 列なし・4フィールド)
+    REAL = (
+        "Recv-Q Send-Q Local Address:Port     Peer Address:Port Process\n"
+        "0      0      100.119.77.64:2222   100.103.190.89:60808\n"
+        "0      0       192.168.0.29:4001   189.146.38.228:4001\n"
+        "0      0          127.0.0.1:3000        127.0.0.1:55200\n"
+        "0      72     100.119.77.64:2222   100.103.190.89:44048\n"
+        "0      0       192.168.0.29:45640 149.154.166.110:443\n"
+    )
+
+    def test_real_format_counts_remote_sessions(self):
+        self.assertEqual(self.ds._parse_ss_established(self.REAL, 2222), 2)
+
+    def test_state_column_format(self):
+        out = (
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
+            "ESTAB 0 0 100.119.77.64:2222 100.103.190.89:60808\n"
+            "LISTEN 0 4096 0.0.0.0:2222 0.0.0.0:*\n"
+            "ESTAB 0 0 [::ffff:100.119.77.64]:2222 [::ffff:100.103.190.89]:51000\n"
+            "ESTAB 0 0 127.0.0.1:2222 127.0.0.1:50000\n"
+        )
+        self.assertEqual(self.ds._parse_ss_established(out, 2222), 2)
+
+    def test_loopback_peer_excluded(self):
+        out = "0 0 100.119.77.64:2222 127.0.0.1:50000\n0 0 [::1]:2222 [::1]:50001\n"
+        self.assertEqual(self.ds._parse_ss_established(out, 2222), 0)
+
+    def test_empty_and_garbage(self):
+        self.assertEqual(self.ds._parse_ss_established("", 2222), 0)
+        self.assertEqual(self.ds._parse_ss_established(None, 2222), 0)
+        self.assertEqual(self.ds._parse_ss_established("garbage line\n", 2222), 0)
+
+
+class TestCheckWslSshActive(DualSleeperTestCase):
+    CFG = {"enabled": True, "distro": "Ubuntu-Server-24.04", "port": 2222, "poll_interval_seconds": 60}
+
+    def setUp(self):
+        super().setUp()
+        self.queries = {"n": 0}
+        orig = self.ds._query_wsl_ss_output
+        self.addCleanup(setattr, self.ds, "_query_wsl_ss_output", orig)
+
+    def _fake(self, output):
+        def fake(distro):
+            self.queries["n"] += 1
+            return output
+        return fake
+
+    def test_disabled_never_queries(self):
+        self.ds._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
+        self.assertEqual(self.ds.check_wsl_ssh_active({"enabled": False}), (False, 0))
+        self.assertEqual(self.ds.check_wsl_ssh_active({}), (False, 0))
+        self.assertEqual(self.ds.check_wsl_ssh_active(None), (False, 0))
+        self.assertEqual(self.queries["n"], 0)
+
+    def test_active_and_cache_and_force(self):
+        self.ds._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
+        self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (True, 2))
+        self.assertEqual(self.queries["n"], 1)
+        self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (True, 2))
+        self.assertEqual(self.queries["n"], 1)  # キャッシュ命中 (再問い合わせなし)
+        self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG, force=True), (True, 2))
+        self.assertEqual(self.queries["n"], 2)  # force は再問い合わせ
+
+    def test_distro_not_running_returns_inactive(self):
+        self.ds._query_wsl_ss_output = self._fake(None)
+        self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (False, 0))
+
+    def test_no_sessions_returns_inactive(self):
+        self.ds._query_wsl_ss_output = self._fake("Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n")
+        self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (False, 0))
+
+
+@unittest.skipUnless(os.name == "nt", "wsl.exe は Windows 実機でのみ確認する")
+class TestWslSshWindows(unittest.TestCase):
+    def test_check_returns_tuple_without_raising(self):
+        tmp = tempfile.mkdtemp(prefix="ds_test_win_")
+        try:
+            ds = load_fresh_module(tmp)
+            active, count = ds.check_wsl_ssh_active(
+                {"enabled": True, "distro": "Ubuntu-Server-24.04", "port": 2222})
+            self.assertIsInstance(active, bool)
+            self.assertIsInstance(count, int)
+        finally:
+            shutil.rmtree(tmp, True)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
