@@ -79,7 +79,6 @@
 | | `standby_after_monitor_off_seconds` | `300` | 秒 | モニター消灯(State 2)後、システムがスリープするまでの待機時間 (5分)。 |
 | | `force_monitor_off_idle_seconds` | `900` | 秒 | 無操作が長期間継続した際に強制消灯する時間 (15分)。 |
 | | `force_sleep_on_dialog` | `false` | bool | 保存確認ダイアログ等でスリープ拒否された際、強制スリープするか。 |
-| | `hibernate_start_hour` / `end_hour` | `0` / `0` | 時 | スリープの代わりに自動で休止状態(S4)にする時間帯（0で無効）。 |
 | | `no_sleep_start_hour` / `end_hour` | `0` / `0` | 時 | スリープ・消灯を完全に禁止する時間帯（0で無効）。 |
 | **通信判定** | `network_limit_kbs` | `30.0` | KB/s | **消灯前(State 1)** の通信判定しきい値（未登録動画の点灯維持用）。 |
 | | `dynamic_network_margin_kbs` | `30.0` | KB/s | **消灯中(State 2)** の動的ベースライン通信量に加算するマージン速度。 |
@@ -114,6 +113,7 @@
 | | `power_plan_control.high_performance_on_ai` | `true` | bool | AI推論・学習検知時に「高パフォーマンス」へ昇格するか。 |
 | | `power_plan_control.high_performance_on_cpu` | `true` | bool | CPU高負荷検知時に「高パフォーマンス」へ昇格するか。 |
 | | `power_plan_control.ai_plan_cooldown_seconds` | `180` | 秒 | AI処理終了後、高パフォーマンスを維持するクールダウン秒数（3分、急な電圧降下防止）。 |
+| | `power_plan_control.hibernate_after_standby_seconds` | `0` | 秒 | スタンバイ後、この秒数が経過したら電源プランの機能（HIBERNATEIDLE）で自動的に休止状態へ移行させる。起動時に管理対象プラン（元プラン／省電力／高パフォーマンス／究極）へ反映（0で管理しない）。 |
 | **落雷保護** | `lightning_protection.enabled` | `false` | bool | 近隣の落雷・豪雨接近時の自動休止状態退避機能。 |
 | | `lightning_protection.location` | `"35.681236, 139.767125"` | 緯度,経度 | PC設置場所の Google マップ座標（東京駅例）。 |
 | | `lightning_protection.auto_hibernate` | `"state2_only"` | 文字列 | 自動休止の動作条件（`"state2_only"`, `"always"`, `"off"`）。 |

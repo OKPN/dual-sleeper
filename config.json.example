@@ -6,8 +6,6 @@
   "network_check_duration_seconds": 30,
   "check_interval_seconds": 5,
   "standby_after_monitor_off_seconds": 300,
-  "hibernate_start_hour": 0,
-  "hibernate_end_hour": 0,
   "no_sleep_start_hour": 0,
   "no_sleep_end_hour": 0,
   "force_monitor_off_idle_seconds": 900,
@@ -51,7 +49,8 @@
     "cpu_heavy_threshold_percent": 80,
     "cpu_heavy_duration_seconds": 5,
     "auto_background_saver_seconds": 60,
-    "ai_plan_cooldown_seconds": 180
+    "ai_plan_cooldown_seconds": 180,
+    "hibernate_after_standby_seconds": 0
   },
   "lightning_protection": {
     "enabled": false,
@@ -98,4 +97,4 @@
     ],
     "max_duration_seconds": 600
   }
-}
+}

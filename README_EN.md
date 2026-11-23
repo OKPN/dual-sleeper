@@ -73,7 +73,6 @@ No complex installation or account registration required. It runs quietly in the
 | | `standby_after_monitor_off_seconds` | `300` | sec | Standby delay after screen turns off (5 min). |
 | | `force_monitor_off_idle_seconds` | `900` | sec | Forced screen off timeout for long idle (15 min). |
 | | `force_sleep_on_dialog` | `false` | bool | Force sleep if save confirmation dialog rejects sleep. |
-| | `hibernate_start_hour` / `end_hour` | `0` / `0` | hour | Time window to auto-hibernate (S4) instead of sleep (0=disabled). |
 | | `no_sleep_start_hour` / `end_hour` | `0` / `0` | hour | Time window to completely block sleep and monitor off (0=disabled). |
 | **Network** | `network_limit_kbs` | `30.0` | KB/s | **State 1** fixed network limit for unlisted video stream protection. |
 | | `dynamic_network_margin_kbs` | `30.0` | KB/s | **State 2** margin added above dynamic baseline network speed. |
@@ -108,6 +107,7 @@ No complex installation or account registration required. It runs quietly in the
 | | `power_plan_control.high_performance_on_ai` | `true` | bool | Elevate to "High Performance" plan during AI inference/training. |
 | | `power_plan_control.high_performance_on_cpu` | `true` | bool | Elevate to "High Performance" plan during heavy CPU load. |
 | | `power_plan_control.ai_plan_cooldown_seconds` | `180` | sec | Cooldown duration to maintain High Performance post-AI (3 mins, prevents transient voltage drops). |
+| | `power_plan_control.hibernate_after_standby_seconds` | `0` | sec | After this many seconds in standby, the power plan itself (HIBERNATEIDLE) promotes the system to hibernate. Applied at startup to the managed plans (original / Power Saver / High Performance / Ultimate). 0 = unmanaged. |
 | **Lightning** | `lightning_protection.enabled` | `false` | bool | Emergency auto-hibernation during nearby lightning/storm alerts. |
 | | `lightning_protection.location` | `"35.681236, 139.767125"` | lat,lon | Google Maps coordinates for Open-Meteo weather scans (Tokyo Station). |
 | | `lightning_protection.auto_hibernate` | `"state2_only"` | string | Auto-hibernate triggers (`"state2_only"`, `"always"`, `"off"`). |

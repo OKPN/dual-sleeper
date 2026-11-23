@@ -397,6 +397,175 @@ class TestCheckWslSshActive(DualSleeperTestCase):
         self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (False, 0))
 
 
+class TestParseWslGpuOutput(DualSleeperTestCase):
+    def test_typical(self):
+        self.assertEqual(self.ds._parse_wsl_gpu_output("10314, 99\n"), (10314, 99))
+
+    def test_idle(self):
+        self.assertEqual(self.ds._parse_wsl_gpu_output("312, 0\n"), (312, 0))
+
+    def test_empty_and_garbage(self):
+        self.assertIsNone(self.ds._parse_wsl_gpu_output(""))
+        self.assertIsNone(self.ds._parse_wsl_gpu_output(None))
+        self.assertIsNone(self.ds._parse_wsl_gpu_output("garbage line\n"))
+        self.assertIsNone(self.ds._parse_wsl_gpu_output("[N/A], [N/A]\n"))
+
+
+class TestCheckWslGpuActive(DualSleeperTestCase):
+    CFG = {"enabled": True, "distro": "Ubuntu-Server-24.04", "min_vram_mb": 4000, "min_util_percent": 40, "poll_interval_seconds": 60}
+
+    def setUp(self):
+        super().setUp()
+        self.queries = {"n": 0}
+        orig = self.ds._query_wsl_gpu_output
+        self.addCleanup(setattr, self.ds, "_query_wsl_gpu_output", orig)
+
+    def _fake(self, output):
+        def fake(distro):
+            self.queries["n"] += 1
+            return output
+        return fake
+
+    def test_disabled_never_queries(self):
+        self.ds._query_wsl_gpu_output = self._fake("10314, 99\n")
+        self.assertEqual(self.ds.check_wsl_gpu_active({"enabled": False}), (False, 0, 0))
+        self.assertEqual(self.ds.check_wsl_gpu_active({}), (False, 0, 0))
+        self.assertEqual(self.ds.check_wsl_gpu_active(None), (False, 0, 0))
+        self.assertEqual(self.queries["n"], 0)
+
+    def test_active_and_cache_and_force(self):
+        self.ds._query_wsl_gpu_output = self._fake("10314, 99\n")
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (True, 10314, 99))
+        self.assertEqual(self.queries["n"], 1)
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (True, 10314, 99))
+        self.assertEqual(self.queries["n"], 1)  # キャッシュ命中 (再問い合わせなし)
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG, force=True), (True, 10314, 99))
+        self.assertEqual(self.queries["n"], 2)  # force は再問い合わせ
+
+    def test_vram_without_util_is_inactive(self):
+        # モデルを載せたままアイドルの常駐プロセス: VRAM は大きいが計算していないので保護しない
+        self.ds._query_wsl_gpu_output = self._fake("10314, 0\n")
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 10314, 0))
+
+    def test_util_without_vram_is_inactive(self):
+        self.ds._query_wsl_gpu_output = self._fake("512, 99\n")
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 512, 99))
+
+    def test_distro_not_running_returns_inactive(self):
+        self.ds._query_wsl_gpu_output = self._fake(None)
+        self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 0, 0))
+
+
+class TestParseHibernateIdleAc(DualSleeperTestCase):
+    # host01 実機の `powercfg /query <省電力> SUB_SLEEP` 出力から、関係する2ブロックを verbatim 抜粋
+    REAL_ZERO = (
+        "電源設定の GUID: a1841308-3541-4fab-bc81-f71556f20b4a  (省電力)\n"
+        "  サブグループの GUID: 238c9fa8-0aad-41ed-83f4-97be242c8f20  (スリープ)\n"
+        "    電源設定の GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (次の時間が経過後スリープする)\n"
+        "      GUID エイリアス: STANDBYIDLE\n"
+        "    現在の AC 電源設定のインデックス: 0x00000000\n"
+        "    現在の DC 電源設定のインデックス: 0x00000258\n"
+        "\n"
+        "    電源設定の GUID: 9d7815a6-7ee4-497e-8888-515a05f02364  (次の時間が経過後休止状態にする)\n"
+        "      GUID エイリアス: HIBERNATEIDLE\n"
+        "    現在の AC 電源設定のインデックス: 0x00000000\n"
+        "    現在の DC 電源設定のインデックス: 0x00000000\n"
+    )
+
+    def test_real_output_zero(self):
+        self.assertEqual(self.ds._parse_hibernate_idle_ac(self.REAL_ZERO), 0)
+
+    def test_does_not_misread_standbyidle(self):
+        # STANDBYIDLE が 600 秒でも、読むのは HIBERNATEIDLE の 3600 秒でなければならない
+        out = self.REAL_ZERO.replace(
+            "現在の AC 電源設定のインデックス: 0x00000000\n    現在の DC 電源設定のインデックス: 0x00000258",
+            "現在の AC 電源設定のインデックス: 0x00000258\n    現在の DC 電源設定のインデックス: 0x00000258",
+        ).replace(
+            "現在の AC 電源設定のインデックス: 0x00000000\n    現在の DC 電源設定のインデックス: 0x00000000",
+            "現在の AC 電源設定のインデックス: 0x00000e10\n    現在の DC 電源設定のインデックス: 0x00000000",
+        )
+        self.assertEqual(self.ds._parse_hibernate_idle_ac(out), 3600)
+
+    def test_empty_and_garbage(self):
+        self.assertIsNone(self.ds._parse_hibernate_idle_ac(""))
+        self.assertIsNone(self.ds._parse_hibernate_idle_ac(None))
+        self.assertIsNone(self.ds._parse_hibernate_idle_ac("関係ない出力\nAC: 0x10\n"))
+
+
+class TestEnsureHibernateIdle(DualSleeperTestCase):
+    BALANCED = "381b4222-f694-41f0-9685-ff5bb260df2e"
+    SAVER = "a1841308-3541-4fab-bc81-f71556f20b4a"
+    HIGH = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+    ULTIMATE = "e9a42b02-d5df-448d-aa00-03f14749eb61"
+    CFG = {"power_plan_control": {"enabled": True, "hibernate_after_standby_seconds": 3600}}
+
+    def setUp(self):
+        super().setUp()
+        ds = self.ds
+        self.values = {}
+        self.set_calls = []
+        self.get_calls = {"n": 0}
+        self.fail_set_for = set()
+        schemes = {"省電力": self.SAVER, "高パフォーマンス": self.HIGH, "究極": self.ULTIMATE}
+        for name in ("get_power_scheme_by_keyword", "get_hibernate_idle_seconds", "set_hibernate_idle_seconds", "original_power_plan_guid", "original_power_plan_name"):
+            self.addCleanup(setattr, ds, name, getattr(ds, name))
+        ds.get_power_scheme_by_keyword = lambda keyword="": schemes.get(keyword)
+        ds.original_power_plan_guid = self.BALANCED
+        ds.original_power_plan_name = "バランス"
+
+        def fake_get(guid):
+            self.get_calls["n"] += 1
+            return self.values.get(guid)
+
+        def fake_set(guid, seconds):
+            self.set_calls.append((guid, seconds))
+            if guid in self.fail_set_for:
+                return False
+            self.values[guid] = seconds
+            return True
+
+        ds.get_hibernate_idle_seconds = fake_get
+        ds.set_hibernate_idle_seconds = fake_set
+
+    def test_disabled_or_zero_never_touches(self):
+        self.assertEqual(self.ds.ensure_hibernate_idle({"power_plan_control": {"enabled": False, "hibernate_after_standby_seconds": 3600}}), [])
+        self.assertEqual(self.ds.ensure_hibernate_idle({"power_plan_control": {"enabled": True, "hibernate_after_standby_seconds": 0}}), [])
+        self.assertEqual(self.ds.ensure_hibernate_idle({}), [])
+        self.assertEqual(self.ds.ensure_hibernate_idle(None), [])
+        self.assertEqual(self.get_calls["n"], 0)
+        self.assertEqual(self.set_calls, [])
+
+    def test_sets_all_targets_and_verifies(self):
+        self.values = {g: 0 for g in (self.BALANCED, self.SAVER, self.HIGH, self.ULTIMATE)}
+        results = self.ds.ensure_hibernate_idle(self.CFG)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r[4] for r in results))
+        self.assertTrue(all(r[3] == 3600 for r in results))
+        self.assertEqual(len(self.set_calls), 4)
+
+    def test_already_set_skips_writes(self):
+        self.values = {g: 3600 for g in (self.BALANCED, self.SAVER, self.HIGH, self.ULTIMATE)}
+        results = self.ds.ensure_hibernate_idle(self.CFG)
+        self.assertEqual(len(results), 4)
+        self.assertTrue(all(r[4] and r[2] == 3600 for r in results))
+        self.assertEqual(self.set_calls, [])
+
+    def test_original_deduped_with_keyword_guid(self):
+        self.ds.original_power_plan_guid = self.SAVER
+        self.values = {g: 0 for g in (self.SAVER, self.HIGH, self.ULTIMATE)}
+        results = self.ds.ensure_hibernate_idle(self.CFG)
+        self.assertEqual(len(results), 3)
+        self.assertEqual(len(self.set_calls), 3)
+
+    def test_failed_set_reports_not_ok(self):
+        self.values = {g: 0 for g in (self.BALANCED, self.SAVER, self.HIGH, self.ULTIMATE)}
+        self.fail_set_for = {self.HIGH}
+        results = self.ds.ensure_hibernate_idle(self.CFG)
+        by_guid = {r[1]: r for r in results}
+        self.assertFalse(by_guid[self.HIGH][4])
+        self.assertTrue(by_guid[self.SAVER][4])
+
+
 @unittest.skipUnless(os.name == "nt", "wsl.exe は Windows 実機でのみ確認する")
 class TestWslSshWindows(unittest.TestCase):
     def test_check_returns_tuple_without_raising(self):

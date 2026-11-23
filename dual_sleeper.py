@@ -121,6 +121,89 @@ def restore_original_power_scheme():
 # atexit に登録してアプリ終了時に確実に元に戻す
 atexit.register(restore_original_power_scheme)
 
+# 電源プランの SUB_SLEEP サブグループと HIBERNATEIDLE 設定の GUID
+_SUB_SLEEP_GUID = "238c9fa8-0aad-41ed-83f4-97be242c8f20"
+_HIBERNATEIDLE_GUID = "9d7815a6-7ee4-497e-8888-515a05f02364"
+
+def _parse_hibernate_idle_ac(output):
+    """`powercfg /query <GUID> SUB_SLEEP` の出力から HIBERNATEIDLE の AC 設定値 (秒) を取り出します。
+    HIBERNATEIDLE のブロック以降で最初に現れる AC インデックスを読むため、
+    先行する STANDBYIDLE 等の値を誤読しません。解釈できない場合は None。"""
+    if not output:
+        return None
+    m = re.search(
+        re.escape(_HIBERNATEIDLE_GUID) + r".*?AC[^\n]*?:\s*0x([0-9a-fA-F]+)",
+        output, flags=re.DOTALL | re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return int(m.group(1), 16)
+    except ValueError:
+        return None
+
+def get_hibernate_idle_seconds(guid):
+    """指定プランの HIBERNATEIDLE (スタンバイから休止状態へ移行するまでの秒数, AC) を取得します。失敗時は None。"""
+    if os.name != "nt" or not guid:
+        return None
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        res = subprocess.run(["powercfg", "/query", guid, _SUB_SLEEP_GUID], capture_output=True, creationflags=flags, check=True)
+        try:
+            out = res.stdout.decode("cp932")
+        except Exception:
+            out = res.stdout.decode("utf-8", errors="replace")
+        return _parse_hibernate_idle_ac(out)
+    except Exception:
+        return None
+
+def set_hibernate_idle_seconds(guid, seconds):
+    """指定プランの HIBERNATEIDLE (AC) を設定します。"""
+    if os.name != "nt" or not guid:
+        return False
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.run(["powercfg", "/setacvalueindex", guid, _SUB_SLEEP_GUID, _HIBERNATEIDLE_GUID, str(int(seconds))], creationflags=flags, check=True)
+        return True
+    except Exception:
+        return False
+
+def collect_hibernate_idle_targets():
+    """HIBERNATEIDLE の管理対象プラン {GUID: 表示名} を集めます。
+    dual_sleeper がスリープ突入時にアクティブにしうるプランの閉じた集合です:
+    復元対象の元プラン + 省電力 + 高パフォーマンス + 究極のパフォーマンス。"""
+    targets = {}
+    if original_power_plan_guid:
+        targets[original_power_plan_guid.lower()] = original_power_plan_name or "元の電源プラン"
+    for keyword, label in (("省電力", "省電力"), ("高パフォーマンス", "高パフォーマンス"), ("究極", "究極のパフォーマンス")):
+        guid = get_power_scheme_by_keyword(keyword)
+        if guid:
+            targets.setdefault(guid.lower(), label)
+    return targets
+
+def ensure_hibernate_idle(config):
+    """power_plan_control.hibernate_after_standby_seconds を管理対象プランへ反映します。
+    戻り値: 実施結果のリスト [(表示名, GUID, 変更前, 変更後, 成功可否)]。
+    制御オフまたは 0 秒 (管理しない) の場合は何もせず空リストを返します。"""
+    results = []
+    p_cfg = config.get("power_plan_control", {}) if config else {}
+    if not p_cfg.get("enabled", False):
+        return results
+    try:
+        seconds = int(p_cfg.get("hibernate_after_standby_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        return results
+    if seconds <= 0:
+        return results
+    for guid, label in collect_hibernate_idle_targets().items():
+        before = get_hibernate_idle_seconds(guid)
+        if before == seconds:
+            results.append((label, guid, before, before, True))
+            continue
+        ok = set_hibernate_idle_seconds(guid, seconds)
+        after = get_hibernate_idle_seconds(guid) if ok else before
+        results.append((label, guid, before, after, bool(ok and after == seconds)))
+    return results
+
 def _signal_handler(signum, frame):
     restore_original_power_scheme()
     sys.exit(0)
@@ -493,23 +576,6 @@ def go_to_sleep(hibernate=False):
     except Exception as e:
         print(f"{get_timestamp()} [警告] 電源状態の変更に失敗しました: {e}")
         return False
-
-def is_hibernate_time(start_hour, end_hour):
-    """現在時刻が休止状態（ハイバネート）を適用する時間帯にあるか判定します。"""
-    if start_hour is None or end_hour is None:
-        return False
-    if start_hour == 0 and end_hour == 0:
-        return False
-    
-    now = datetime.datetime.now()
-    current_hour = now.hour
-    
-    if start_hour <= end_hour:
-        # 同一日の範囲 (例: 0:00 - 7:00)
-        return start_hour <= current_hour < end_hour
-    else:
-        # 日をまたぐ範囲 (例: 23:00 - 6:00)
-        return current_hour >= start_hour or current_hour < end_hour
 
 def is_no_sleep_time(start_hour, end_hour):
     """現在時刻が「スリープ禁止（モニター消灯のみ許可）」を適用する時間帯にあるか判定します。"""
@@ -1412,6 +1478,7 @@ def check_remote_ports_active(ports_input):
     return False, 0, ports_str
 
 _WSL_SSH_CACHE = {"time": 0.0, "valid": False, "active": False, "count": 0}
+_WSL_GPU_CACHE = {"time": 0.0, "valid": False, "active": False, "used_mb": 0, "util": 0}
 
 def _parse_ss_established(output, target_port):
     """`ss -tn` の出力から、対象ローカルポートへの外部 ESTABLISHED セッション数を数えます (純粋関数)。
@@ -1499,6 +1566,92 @@ def check_wsl_ssh_active(wsl_cfg, force=False):
     _WSL_SSH_CACHE["active"] = active
     _WSL_SSH_CACHE["count"] = count
     return active, count
+
+def _parse_wsl_gpu_output(output):
+    """ディストロ内 nvidia-smi の `--query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits`
+    出力 (例: "10314, 99") から (VRAM使用量MB, GPU使用率%) を取り出します。解釈できない場合は None。"""
+    if not output:
+        return None
+    for line in output.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            return int(float(parts[0])), int(float(parts[1]))
+        except ValueError:
+            continue
+    return None
+
+
+def _query_wsl_gpu_output(distro):
+    """WSL ディストロ内の nvidia-smi から GPU 使用量 (VRAM MB / 使用率 %) の CSV 出力を取得します。
+    _query_wsl_ss_output と同じガード (起動中ディストロにのみ問い合わせる) を使うため、
+    停止中のディストロを起動してしまう副作用はありません。失敗時は None。
+    WSL 内の nvidia-smi は /usr/lib/wsl/lib/nvidia-smi (ドライバ shim) が正道で PATH 上に
+    無い環境が多いため、絶対パスを優先し、空応答なら PATH 経由にもフォールバックします。"""
+    if os.name != "nt":
+        return None
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        listed = subprocess.run(["wsl.exe", "--list", "--running"], capture_output=True, timeout=10, creationflags=flags)
+        raw = listed.stdout or b""
+        running_text = raw.decode("utf-16le", errors="ignore")
+        if distro not in running_text:
+            running_text = raw.decode(errors="ignore")
+        if distro not in running_text:
+            return None
+        query = ["--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"]
+        result = subprocess.run(["wsl.exe", "-d", distro, "--", "/usr/lib/wsl/lib/nvidia-smi"] + query,
+                                capture_output=True, timeout=10, creationflags=flags)
+        text = (result.stdout or b"").decode(errors="ignore")
+        if not text.strip():
+            result = subprocess.run(["wsl.exe", "-d", distro, "--", "nvidia-smi"] + query,
+                                    capture_output=True, timeout=10, creationflags=flags)
+            text = (result.stdout or b"").decode(errors="ignore")
+        return text
+    except Exception:
+        return None
+
+
+def check_wsl_gpu_active(wsl_cfg, force=False):
+    """WSL ディストロ内で GPU が本格稼働しているか判定します。
+    WSL プロセスの VRAM 消費は Windows 側 nvidia-smi では N/A となり get_gpu_status の
+    プロセス別裏取りが成立しないため、ディストロ側 nvidia-smi の総量で判定します。
+    VRAM だけでは「モデルを載せたままアイドル」の常駐プロセスまで保護してしまうため、
+    使用率との AND を条件にします。このディストロは AI 専用であり、GB 単位の VRAM を
+    確保しながら計算し続けているのは AI ワークロードだけです。
+    check_wsl_ssh_active と同じく結果は poll_interval_seconds の間キャッシュします。
+    戻り値: (active: bool, used_vram_mb: int, gpu_util_percent: int)"""
+    if not isinstance(wsl_cfg, dict) or not wsl_cfg.get("enabled", False):
+        return False, 0, 0
+    distro = str(wsl_cfg.get("distro", "Ubuntu-Server-24.04"))
+    try:
+        min_vram_mb = int(wsl_cfg.get("min_vram_mb", 4000))
+    except (TypeError, ValueError):
+        min_vram_mb = 4000
+    try:
+        min_util = int(wsl_cfg.get("min_util_percent", 40))
+    except (TypeError, ValueError):
+        min_util = 40
+    try:
+        interval = float(wsl_cfg.get("poll_interval_seconds", 60))
+    except (TypeError, ValueError):
+        interval = 60.0
+    interval = max(5.0, interval)
+
+    now = time.monotonic()
+    if not force and _WSL_GPU_CACHE["valid"] and now - _WSL_GPU_CACHE["time"] < interval:
+        return _WSL_GPU_CACHE["active"], _WSL_GPU_CACHE["used_mb"], _WSL_GPU_CACHE["util"]
+
+    parsed = _parse_wsl_gpu_output(_query_wsl_gpu_output(distro))
+    used_mb, util = parsed if parsed is not None else (0, 0)
+    active = used_mb >= min_vram_mb and util >= min_util
+    _WSL_GPU_CACHE["time"] = now
+    _WSL_GPU_CACHE["valid"] = True
+    _WSL_GPU_CACHE["active"] = active
+    _WSL_GPU_CACHE["used_mb"] = used_mb
+    _WSL_GPU_CACHE["util"] = util
+    return active, used_mb, util
 
 class NetworkMonitor:
     def __init__(self):
@@ -1600,8 +1753,6 @@ def load_config():
         "network_check_duration_seconds": 30,
         "check_interval_seconds": 5,
         "standby_after_monitor_off_seconds": 300,
-        "hibernate_start_hour": 0,
-        "hibernate_end_hour": 0,
         "no_sleep_start_hour": 0,
         "no_sleep_end_hour": 0,
         "force_monitor_off_idle_seconds": 900,
@@ -1621,7 +1772,8 @@ def load_config():
             "high_performance_on_cpu": False,
             "cpu_heavy_threshold_percent": 80,
             "cpu_heavy_duration_seconds": 5,
-            "auto_background_saver_seconds": 60
+            "auto_background_saver_seconds": 60,
+            "hibernate_after_standby_seconds": 0
         },
         "gpu_protect_processes": [
             "python.exe", "python",
@@ -1647,6 +1799,13 @@ def load_config():
             "enabled": False,
             "distro": "Ubuntu-Server-24.04",
             "port": 2222,
+            "poll_interval_seconds": 60
+        },
+        "wsl_gpu_protection": {
+            "enabled": False,
+            "distro": "Ubuntu-Server-24.04",
+            "min_vram_mb": 4000,
+            "min_util_percent": 40,
             "poll_interval_seconds": 60
         },
         "wol_url": "",
@@ -2020,7 +2179,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             mode_labels = {
                                 "sleep": "強制スタンバイ (スリープ)",
                                 "hibernate": "強制休止状態 (ハイバネート)",
-                                None: "予約なし (時間帯制御)"
+                                None: "予約なし (通常動作)"
                             }
                             next_labels = {
                                 "sleep": "強制休止状態 (ハイバネート)",
@@ -2042,7 +2201,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         mode_labels = {
                             "sleep": "強制スタンバイ (スリープ)",
                             "hibernate": "強制休止状態 (ハイバネート)",
-                            None: "なし (通常時間帯制御)"
+                            None: "なし (通常動作)"
                         }
                         mode_str = mode_labels.get(force_power_mode, "なし")
                         
@@ -2142,6 +2301,13 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         else:
                             wsl_srv_str = "オフ"
 
+                        wsl_gpu_cfg_s = config_tmp.get("wsl_gpu_protection", {})
+                        if isinstance(wsl_gpu_cfg_s, dict) and wsl_gpu_cfg_s.get("enabled", False):
+                            has_wsl_gpu_s, wsl_gpu_used_s, wsl_gpu_util_s = check_wsl_gpu_active(wsl_gpu_cfg_s)
+                            wsl_gpu_str = f"🐧 稼働中 (VRAM {wsl_gpu_used_s}MB / {wsl_gpu_util_s}%)" if has_wsl_gpu_s else f"💤 稼働なし (VRAM {wsl_gpu_used_s}MB / {wsl_gpu_util_s}%)"
+                        else:
+                            wsl_gpu_str = "オフ"
+
                         reply_text = (
                             f"📊 **[{pc_name}] 現在のステータス**\n"
                             f"·状態: {state_str}\n"
@@ -2154,6 +2320,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             f"·GPU使用率: {current_gpu_util} %\n"
                             f"·ゲームサーバ保護: `{game_srv_str}`\n"
                             f"·WSL SSH保護: `{wsl_srv_str}`\n"
+                            f"·WSL GPU保護: `{wsl_gpu_str}`\n"
                             f"·落雷: `{lightning_status_str}`\n"
                             f"·強制点灯: `{media_str}`\n"
                             f"·電源予約: `{mode_str}`\n"
@@ -2291,12 +2458,12 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     standby_limit = config.get("standby_after_monitor_off_seconds", 0)
     if standby_limit > 0:
         print(f"  ・システムスリープ遅延: {standby_limit} 秒 (モニター消灯後)")
-        start_h = config.get("hibernate_start_hour")
-        end_h = config.get("hibernate_end_hour")
-        if start_h is not None and end_h is not None and (start_h > 0 or end_h > 0):
-            print(f"  ・夜間休止状態の時間帯: {start_h}:00 〜 {end_h}:00 (それ以外はスタンバイ)")
+        ppc_tmp = config.get("power_plan_control", {})
+        hib_sec = ppc_tmp.get("hibernate_after_standby_seconds", 0)
+        if ppc_tmp.get("enabled", False) and hib_sec:
+            print(f"  ・スタンバイ後の休止移行: {hib_sec} 秒 (電源プランの自動移行に委任)")
         else:
-            print("  ・夜間休止状態の時間帯: 無効")
+            print("  ・スタンバイ後の休止移行: 無効 (スタンバイのまま)")
     else:
         print("  ・システムスリープ遅延: 無効 (モニター消灯のみ)")
         
@@ -2405,6 +2572,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     wsl_enabled_boot = isinstance(wsl_cfg_boot, dict) and wsl_cfg_boot.get("enabled", False)
     wsl_desc = f"有効 (ディストロ: {wsl_cfg_boot.get('distro', 'Ubuntu-Server-24.04')} / ポート: {wsl_cfg_boot.get('port', 2222)} | 接続中はスリープ絶対無効)" if wsl_enabled_boot else "無効"
     print(f"  ・WSL SSH保護        : {wsl_desc}")
+
+    wsl_gpu_cfg_boot = config.get("wsl_gpu_protection", {})
+    wsl_gpu_enabled_boot = isinstance(wsl_gpu_cfg_boot, dict) and wsl_gpu_cfg_boot.get("enabled", False)
+    wsl_gpu_desc = f"有効 (ディストロ: {wsl_gpu_cfg_boot.get('distro', 'Ubuntu-Server-24.04')} / VRAM {wsl_gpu_cfg_boot.get('min_vram_mb', 4000)}MB以上 かつ 使用率 {wsl_gpu_cfg_boot.get('min_util_percent', 40)}%以上でスリープ絶対無効)" if wsl_gpu_enabled_boot else "無効"
+    print(f"  ・WSL GPU保護        : {wsl_gpu_desc}")
     
     # 点灯延長対象タイトルの出力
     keep_awake_kw = config.get("keep_awake_window_titles", [])
@@ -2464,7 +2636,18 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 original_power_plan_name = act_name
                 name_str = f" ({original_power_plan_name})" if original_power_plan_name else ""
                 print(f"{get_timestamp()} [電源プロファイル制御] 元の電源プラン{name_str} を安全保存しました。")
-    
+
+    # スタンバイ→休止の自動移行 (電源プランの HIBERNATEIDLE) を管理対象プランへ反映
+    if p_cfg.get("enabled", False):
+        for label, guid, before, after, ok in ensure_hibernate_idle(config):
+            if ok and before == after:
+                print(f"{get_timestamp()} [電源プロファイル制御] {label} のスタンバイ後休止移行は {after} 秒で設定済みです。")
+            elif ok:
+                print(f"{get_timestamp()} [電源プロファイル制御] {label} のスタンバイ後休止移行を {before} 秒から {after} 秒へ設定しました。")
+            else:
+                before_str = before if before is not None else "取得失敗"
+                print(f"{get_timestamp()} [警告] {label} のスタンバイ後休止移行の設定に失敗しました (設定前: {before_str})。")
+
     # 状態定義:
     # 0: 通常状態（無操作時間を見守る）
     # 1: 通信監視状態（無操作状態になり、ネットワークの低通信が継続するのを待つ）
@@ -2600,7 +2783,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             elif force_power_mode == "hibernate":
                                 print(f"\n{get_timestamp()} [手動予約] 次回スリープ移行時、強制的に「休止状態 (ハイバネート)」を実行します。(復帰時にリセット)")
                             else:
-                                print(f"\n{get_timestamp()} [手動予約] 予約された電源モードを解除しました。(通常設定の時間帯制御に戻ります)")
+                                print(f"\n{get_timestamp()} [手動予約] 予約された電源モードを解除しました。(通常動作に戻ります)")
                                 
                         elif ch == "s":
                             # サーバモード設定のトグル切り替え (off -> desktop -> always -> off)
@@ -3286,12 +3469,22 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     wsl_enabled = isinstance(wsl_cfg, dict) and wsl_cfg.get("enabled", False)
                     has_wsl_ssh, wsl_ssh_count = check_wsl_ssh_active(wsl_cfg) if wsl_enabled else (False, 0)
 
-                    if (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh):
-                        last_game_server_active_time = time.monotonic()
-                        last_protection_source = "wsl" if (has_wsl_ssh and not has_game_player) else "game"
+                    # WSL GPU 保護 (WSL 内の GPU 稼働は Windows 側のプロセス別 VRAM で裏取りできないため、ディストロ内の nvidia-smi 総量で判定)
+                    wsl_gpu_cfg = config.get("wsl_gpu_protection", {})
+                    wsl_gpu_enabled = isinstance(wsl_gpu_cfg, dict) and wsl_gpu_cfg.get("enabled", False)
+                    has_wsl_gpu, wsl_gpu_used_mb, wsl_gpu_util = check_wsl_gpu_active(wsl_gpu_cfg) if wsl_gpu_enabled else (False, 0, 0)
 
-                    is_gs_latched = (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh) or \
-                        ((gs_enabled or wsl_enabled) and (time.monotonic() - last_game_server_active_time < 60.0))
+                    if (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh) or (wsl_gpu_enabled and has_wsl_gpu):
+                        last_game_server_active_time = time.monotonic()
+                        if has_game_player:
+                            last_protection_source = "game"
+                        elif has_wsl_ssh:
+                            last_protection_source = "wsl"
+                        else:
+                            last_protection_source = "wsl_gpu"
+
+                    is_gs_latched = (gs_enabled and has_game_player) or (wsl_enabled and has_wsl_ssh) or (wsl_gpu_enabled and has_wsl_gpu) or \
+                        ((gs_enabled or wsl_enabled or wsl_gpu_enabled) and (time.monotonic() - last_game_server_active_time < 60.0))
 
                     margin_kbs = config.get("dynamic_network_margin_kbs", 20.0)
                     base_sp = net_monitor.get_baseline_speed()
@@ -3330,6 +3523,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             if low_net_standby_start_time is not None:
                                 if last_protection_source == "wsl" and not has_game_player:
                                     print(f"\n{get_timestamp()} [タイマーリセット] 🐧 WSL SSHセッション (接続数 {max(1, wsl_ssh_count)}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
+                                elif last_protection_source == "wsl_gpu" and not has_game_player:
+                                    print(f"\n{get_timestamp()} [タイマーリセット] 🐧 WSL GPU稼働 (VRAM {wsl_gpu_used_mb}MB / 使用率 {wsl_gpu_util}%) を検知したためスリープを絶対無効化・タイマーリセットしました。")
                                 else:
                                     p_disp_count = max(1, p_count)
                                     print(f"\n{get_timestamp()} [タイマーリセット] 🎮 ゲームサーバー接続中 (ポート: {p_ports_str} / 接続数 {p_disp_count}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
@@ -3455,10 +3650,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 fc_hours = config.get("lightning_protection", {}).get("forecast_protection", {}).get("lookahead_hours", 3)
                                 mode_desc = f"雷予報連動 (直近{fc_hours}時間内) により、「休止状態（自動昇格）」"
                             else:
-                                start_h = config.get("hibernate_start_hour")
-                                end_h = config.get("hibernate_end_hour")
-                                use_hibernate = is_hibernate_time(start_h, end_h)
-                                mode_desc = "時間帯設定に従い、「休止状態」" if use_hibernate else "時間帯設定に従い、「スタンバイ」"
+                                use_hibernate = False
+                                mode_desc = "通常動作「スタンバイ (スリープ)」"
                             
                             mode_name = "休止状態 (ハイバネート)" if use_hibernate else "スタンバイ (スリープ)"
                             pending_sec = config.get("sleep_pending_seconds", 30)
@@ -3575,6 +3768,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                             _wsl_cfg_p = config.get("wsl_ssh_protection", {})
                                             _wsl_en_p = isinstance(_wsl_cfg_p, dict) and _wsl_cfg_p.get("enabled", False)
                                             _has_wsl_p, _wsl_c_p = check_wsl_ssh_active(_wsl_cfg_p, force=protect_recheck_first) if _wsl_en_p else (False, 0)
+                                            _wsl_gpu_cfg_p = config.get("wsl_gpu_protection", {})
+                                            _wsl_gpu_en_p = isinstance(_wsl_gpu_cfg_p, dict) and _wsl_gpu_cfg_p.get("enabled", False)
+                                            _has_wsl_gpu_p, _wsl_gpu_used_p, _wsl_gpu_util_p = check_wsl_gpu_active(_wsl_gpu_cfg_p, force=protect_recheck_first) if _wsl_gpu_en_p else (False, 0, 0)
                                             protect_recheck_first = False
                                             _gpu_p, _gpu_act_p = get_gpu_status(config.get("gpu_protect_processes", []), min_vram_mb=config.get("gpu_protect_min_vram_mb", 500))
                                             _gpu_busy_p = (config.get("gpu_limit_percent", 0) > 0 and _gpu_p >= config.get("gpu_limit_percent", 0) and _gpu_act_p)
@@ -3582,6 +3778,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                                 protect_detail = "ゲームサーバ/リモート接続 (ポート保護)"
                                             elif _has_wsl_p:
                                                 protect_detail = "WSL SSHセッション (リモート接続)"
+                                            elif _has_wsl_gpu_p:
+                                                protect_detail = f"WSL GPU稼働 (VRAM {_wsl_gpu_used_p}MB / 使用率 {_wsl_gpu_util_p}%)"
                                             elif _gpu_busy_p:
                                                 protect_detail = f"AI利用 (Python GPU: {_gpu_p}%)"
                                             elif is_downloading_active(downloads_dir):
