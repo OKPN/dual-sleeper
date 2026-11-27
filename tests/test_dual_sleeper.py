@@ -579,5 +579,97 @@ class TestWslSshWindows(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, True)
 
+
+class TestParseParsecLogLine(DualSleeperTestCase):
+    def test_connected_and_disconnected(self):
+        self.assertEqual(
+            self.ds._parse_parsec_log_line("[I 2026-11-27 19:33:15] OKPN#16729573 connected."),
+            ("connected", "OKPN#16729573"),
+        )
+        self.assertEqual(
+            self.ds._parse_parsec_log_line("[I 2026-11-27 19:34:35] OKPN#16729573 disconnected."),
+            ("disconnected", "OKPN#16729573"),
+        )
+
+    def test_ignores_other_lines(self):
+        self.assertIsNone(self.ds._parse_parsec_log_line("[D 2026-11-27 19:33:28] [0] FPS:7.6/0, L:6.3/170.3"))
+        self.assertIsNone(self.ds._parse_parsec_log_line("[D 2026-11-27 19:33:22] cg event: cwindow: 101"))
+        self.assertIsNone(self.ds._parse_parsec_log_line(""))
+        self.assertIsNone(self.ds._parse_parsec_log_line(None))
+
+
+class TestParsecMonitor(DualSleeperTestCase):
+    def setUp(self):
+        super().setUp()
+        self.log_path = os.path.join(self.tmp, "parsec_log.txt")
+        self.proc_running = True
+
+    def _cfg(self, enabled=True, stale=60):
+        return {
+            "parsec_wake_protection": {
+                "enabled": enabled,
+                "log_path": self.log_path,
+                "stale_timeout_seconds": stale,
+            }
+        }
+
+    def test_disabled_returns_inactive(self):
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:33:15] OKPN#16729573 connected.\n")
+        mon = self.ds.ParsecMonitor(process_checker=lambda: True)
+        self.assertEqual(mon.poll(self._cfg(enabled=False)), (False, set()))
+        self.assertEqual(mon.poll({}), (False, set()))
+
+    def test_connect_and_disconnect_lifecycle_with_multi_client(self):
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[D 2026-11-27 19:30:00] hosting: Initial /me interval\n")
+        mon = self.ds.ParsecMonitor(process_checker=lambda: self.proc_running)
+        self.assertEqual(mon.poll(self._cfg()), (False, set()))
+
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:33:15] Alice#1 connected.\n")
+        self.assertEqual(mon.poll(self._cfg()), (True, {"Alice#1"}))
+
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:33:20] Bob#2 connected.\n")
+        self.assertEqual(mon.poll(self._cfg()), (True, {"Alice#1", "Bob#2"}))
+
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:34:00] Alice#1 disconnected.\n")
+        self.assertEqual(mon.poll(self._cfg()), (True, {"Bob#2"}))
+
+        with open(self.log_path, "a", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:34:35] Bob#2 disconnected.\n")
+        self.assertEqual(mon.poll(self._cfg()), (False, set()))
+
+    def test_log_rotation_resets_offset(self):
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[D 2026-11-27 19:30:00] " + ("x" * 200) + "\n")
+        mon = self.ds.ParsecMonitor(process_checker=lambda: True)
+        self.assertEqual(mon.poll(self._cfg()), (False, set()))
+
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:35:00] Carol#3 connected.\n")
+        self.assertEqual(mon.poll(self._cfg()), (True, {"Carol#3"}))
+
+    def test_stale_startup_leftover_is_ignored(self):
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:33:15] OKPN#16729573 connected.\n")
+        old_ts = self.ds.time.time() - 3600
+        os.utime(self.log_path, (old_ts, old_ts))
+        mon = self.ds.ParsecMonitor(process_checker=lambda: True)
+        self.assertEqual(mon.poll(self._cfg(stale=60)), (False, set()))
+
+    def test_process_exit_clears_active_clients(self):
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write("[I 2026-11-27 19:33:15] OKPN#16729573 connected.\n")
+        mon = self.ds.ParsecMonitor(process_checker=lambda: self.proc_running)
+        self.assertEqual(mon.poll(self._cfg()), (True, {"OKPN#16729573"}))
+
+        self.proc_running = False
+        mon._last_proc_check_mono = 0.0  # 5秒チェック間隔を強制経過させる
+        self.assertEqual(mon.poll(self._cfg()), (False, set()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

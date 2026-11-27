@@ -1653,6 +1653,147 @@ def check_wsl_gpu_active(wsl_cfg, force=False):
     _WSL_GPU_CACHE["util"] = util
     return active, used_mb, util
 
+
+_PARSEC_CONN_RE = re.compile(
+    r"^\[\w\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\]\s+(.+?)\s+(connected|disconnected)\.\s*$"
+)
+
+
+def _parse_parsec_log_line(line):
+    """Parsec ホストログの 1 行から ('connected'|'disconnected', client_id) を返す。該当しない行は None。"""
+    if not line:
+        return None
+    m = _PARSEC_CONN_RE.match(line.strip())
+    if not m:
+        return None
+    return m.group(2), m.group(1).strip()
+
+
+def _is_parsec_process_running():
+    """parsecd.exe が実行中かどうかを返す。"""
+    try:
+        for proc in psutil.process_iter(["name"]):
+            name = proc.info.get("name")
+            if name and "parsec" in name.lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+class ParsecMonitor:
+    """Parsec ホストログ (log.txt) の末尾追記を監視してクライアント疎通状態を追跡する。"""
+
+    def __init__(self, process_checker=None):
+        self._initialized = False
+        self._log_path = None
+        self._offset = 0
+        self._active_clients = set()
+        self._last_activity_mono = 0.0
+        self._last_proc_check_mono = 0.0
+        self._process_checker = process_checker or _is_parsec_process_running
+
+    def _reset_state(self):
+        self._active_clients.clear()
+        self._offset = 0
+        self._last_activity_mono = 0.0
+
+    def _apply_lines(self, text):
+        any_line = False
+        for line in text.splitlines():
+            if line.strip():
+                any_line = True
+            parsed = _parse_parsec_log_line(line)
+            if parsed:
+                event, client = parsed
+                if event == "connected":
+                    self._active_clients.add(client)
+                elif event == "disconnected":
+                    self._active_clients.discard(client)
+        return any_line
+
+    def poll(self, cfg):
+        """現在の Parsec 接続状態 (active: bool, clients: set[str]) を返す。"""
+        p_cfg = cfg.get("parsec_wake_protection", {}) if isinstance(cfg, dict) else {}
+        if not isinstance(p_cfg, dict) or not p_cfg.get("enabled", False):
+            self._initialized = False
+            self._reset_state()
+            return False, set()
+
+        log_path = str(p_cfg.get("log_path", r"C:\ProgramData\Parsec\log.txt") or r"C:\ProgramData\Parsec\log.txt")
+        try:
+            stale_sec = float(p_cfg.get("stale_timeout_seconds", 60))
+        except (TypeError, ValueError):
+            stale_sec = 60.0
+
+        if log_path != self._log_path:
+            self._log_path = log_path
+            self._initialized = False
+            self._reset_state()
+
+        now_mono = time.monotonic()
+
+        try:
+            st = os.stat(log_path)
+            file_size = st.st_size
+            file_mtime = st.st_mtime
+        except OSError:
+            self._reset_state()
+            self._initialized = True
+            return False, set()
+
+        # 初回またはログローテーション(サイズ縮小)時は末尾チャンクから現在状態を復元
+        if not self._initialized or file_size < self._offset:
+            self._reset_state()
+            read_start = max(0, file_size - 131072)  # 最大128KB
+            try:
+                with open(log_path, "rb") as f:
+                    f.seek(read_start)
+                    chunk = f.read().decode("utf-8", errors="replace")
+                    self._offset = f.tell()
+                if read_start > 0:
+                    # 途中行を切り捨てる
+                    nl_idx = chunk.find("\n")
+                    if nl_idx != -1:
+                        chunk = chunk[nl_idx + 1:]
+                self._apply_lines(chunk)
+                # 起動時点で前回のログが古すぎる、またはParsec未起動なら残骸とみなしてクリア
+                if self._active_clients:
+                    age_sec = max(0.0, time.time() - file_mtime)
+                    if (stale_sec > 0 and age_sec >= stale_sec) or not self._process_checker():
+                        self._active_clients.clear()
+                    else:
+                        self._last_activity_mono = now_mono
+                self._initialized = True
+            except OSError:
+                self._reset_state()
+                return False, set()
+        elif file_size > self._offset:
+            try:
+                with open(log_path, "rb") as f:
+                    f.seek(self._offset)
+                    chunk = f.read().decode("utf-8", errors="replace")
+                    self._offset = f.tell()
+                if self._apply_lines(chunk):
+                    self._last_activity_mono = now_mono
+            except OSError:
+                pass
+
+        # 異常終了(disconnected. 未出力)に対するセーフティガード
+        if self._active_clients:
+            if now_mono - self._last_proc_check_mono >= 5.0:
+                self._last_proc_check_mono = now_mono
+                if not self._process_checker():
+                    self._active_clients.clear()
+            if self._active_clients and stale_sec > 0 and self._last_activity_mono > 0:
+                if now_mono - self._last_activity_mono >= stale_sec:
+                    age_sec = max(0.0, time.time() - file_mtime)
+                    if age_sec >= stale_sec:
+                        self._active_clients.clear()
+
+        return bool(self._active_clients), set(self._active_clients)
+
+
 class NetworkMonitor:
     def __init__(self):
         self.last_io_by_nic = self._get_filtered_io()
@@ -1807,6 +1948,11 @@ def load_config():
             "min_vram_mb": 4000,
             "min_util_percent": 40,
             "poll_interval_seconds": 60
+        },
+        "parsec_wake_protection": {
+            "enabled": False,
+            "log_path": r"C:\ProgramData\Parsec\log.txt",
+            "stale_timeout_seconds": 60
         },
         "wol_url": "",
         "lightning_protection": {
@@ -2577,6 +2723,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     wsl_gpu_enabled_boot = isinstance(wsl_gpu_cfg_boot, dict) and wsl_gpu_cfg_boot.get("enabled", False)
     wsl_gpu_desc = f"有効 (ディストロ: {wsl_gpu_cfg_boot.get('distro', 'Ubuntu-Server-24.04')} / VRAM {wsl_gpu_cfg_boot.get('min_vram_mb', 4000)}MB以上 かつ 使用率 {wsl_gpu_cfg_boot.get('min_util_percent', 40)}%以上でスリープ絶対無効)" if wsl_gpu_enabled_boot else "無効"
     print(f"  ・WSL GPU保護        : {wsl_gpu_desc}")
+
+    parsec_cfg_boot = config.get("parsec_wake_protection", {})
+    parsec_enabled_boot = isinstance(parsec_cfg_boot, dict) and parsec_cfg_boot.get("enabled", False)
+    parsec_desc = f"有効 (疎通検知で自動点灯＆画面維持 / 切断で通常復帰)" if parsec_enabled_boot else "無効 (初期無効)"
+    print(f"  ・Parsec連動点灯      : {parsec_desc}")
     
     # 点灯延長対象タイトルの出力
     keep_awake_kw = config.get("keep_awake_window_titles", [])
@@ -2609,6 +2760,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
         tg_thread.start()
 
     net_monitor = NetworkMonitor()
+    parsec_monitor = ParsecMonitor()
+    was_parsec_active = False
     
     # 電源プロファイル制御の有効化時、現在アクティブな元プランを保存 (default_power_plan 指定 + 省電力誤記憶防止ガード)
     p_cfg = config.get("power_plan_control", {})
@@ -2726,6 +2879,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 # コントローラー(XInput)の操作検知をリアルタイムチェック
                 if check_controller_activity():
                     last_controller_input_time = time.time()
+
+                # Parsec 疎通検知 (消灯中/待機中に新規接続されたら即座にサブループを抜けて点灯へ)
+                _p_act_sub, _ = parsec_monitor.poll(config)
+                if _p_act_sub and (not was_parsec_active or state != 0):
+                    break
 
                 # ===== グローバルホットキー (Win + Ctrl + Shift + Alt + M) トグル判定 =====
                 if hotkey_state2_triggered:
@@ -2922,6 +3080,32 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             # 設定を毎ループ再読み込み（稼働中に設定変更できるようにする）
             config = load_config()
 
+            # ===== Parsec 疎通検知 ＆ 自動モニター点灯・画面維持 =====
+            is_parsec_active, parsec_clients = parsec_monitor.poll(config)
+            if is_parsec_active:
+                if not was_parsec_active or state != 0:
+                    clients_str = ", ".join(sorted(parsec_clients)) if parsec_clients else "client"
+                    if state == 2:
+                        turn_on_monitor()
+                    restore_original_power_scheme()
+                    state = 0
+                    low_net_start_time = None
+                    low_net_standby_start_time = None
+                    is_retrying = False
+                    retry_start_time = None
+                    has_sent_10min_warning = False
+                    extended_standby_limit = 0
+                    force_power_mode = None
+                    media_force_on_until = 0
+                    current_media_force_until = 0.0
+                    print(f"\n{get_timestamp()} [Parsec連動] 🖥️ Parsec 接続検知 ({clients_str}) のためモニターを点灯し、通常状態 (State 0) を維持します。")
+                last_wakeup_time = time.time()
+                was_parsec_active = True
+            elif was_parsec_active:
+                was_parsec_active = False
+                last_wakeup_time = time.time()
+                print(f"\n{get_timestamp()} [Parsec連動] 🔌 Parsec 全クライアント切断を検知したため、通常の省電力・スリープ監視へ戻ります。")
+
             # グローバル通信ステータスの毎ループリアルタイム同期
             margin_kbs = config.get("dynamic_network_margin_kbs", 20.0)
             current_net_baseline_speed = net_monitor.get_baseline_speed()
@@ -3032,7 +3216,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
             # desktopモードの場合は、デスクトップ表示（アクティブウィンドウなし）を検知した瞬間に
             # 無操作時間の経過を待たずに、直接通信監視状態（State 1）へ移行してカウントを開始する
-            if state == 0 and mode_val == "desktop" and is_desktop_active():
+            if state == 0 and mode_val == "desktop" and is_desktop_active() and not is_parsec_active:
                 state = 1
                 low_net_start_time = time.monotonic()
                 print(f"\n{get_timestamp()} [状態遷移] デスクトップ表示（サーバモード）を検知したため、直接「通信監視状態（State 1）」から開始します。")
@@ -3287,7 +3471,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             restore_original_power_scheme()
                             game_gpu_idle_start_time = None
 
-            if is_cpu_heavy:
+            if is_parsec_active:
+                current_status_reason = "🖥️ Parsec接続中 (画面点灯維持)"
+            elif is_cpu_heavy:
                 current_status_reason = f"🏗️ CPU高負荷処理中 (CPU: {current_cpu_util:.1f}%)"
             elif is_gpu_busy_with_python:
                 current_status_reason = f"🤖 AI利用中 (Python GPU: {gpu_util}%)"
@@ -3312,9 +3498,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             current_idle_sec = idle_sec
             current_net_speed = speed
             
-            # 【共通の割り込み処理】長時間の無操作で強制モニターオフにする判定
+            # 【共通の割り込み処理】長時間の無操作で強制モニターオフにする判定 (Parsec接続中は無効)
             force_off_limit = config.get("force_monitor_off_idle_seconds", 0)
-            if state != 2 and force_off_limit > 0 and idle_sec >= force_off_limit:
+            if state != 2 and force_off_limit > 0 and idle_sec >= force_off_limit and not is_parsec_active:
                 print(f"\n{get_timestamp()} [実行] 長時間の無操作 ({idle_sec:.1f} 秒) を検知したため、通信状態を問わずモニターをオフにします。")
                 turn_off_monitor()
                 time.sleep(1.0) # 消灯時のシステムラグやマウスの微振動をやり過ごす
@@ -3325,7 +3511,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             
             if state == 0:
                 # 【通常状態】
-                desktop_status = " (サーバモード)" if is_server_active else ""
+                desktop_status = " (Parsec接続中)" if is_parsec_active else (" (サーバモード)" if is_server_active else "")
                 mode_status = f" | 予約: {force_power_mode.upper() if force_power_mode else 'なし'}"
                 print(f"\r{get_timestamp()} [稼働中] 無操作時間: {idle_sec:.1f}/{limit_sec}秒{desktop_status} | 通信速度: {speed:.1f} KB/s{mode_status}  ", end="", flush=True)
                 
@@ -3333,7 +3519,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 pass
 
                 # 操作がない時間がしきい値を超えたら、通信監視状態に遷移
-                if idle_sec >= limit_sec:
+                if idle_sec >= limit_sec and not is_parsec_active:
                     state = 1
                     low_net_start_time = None
                     print(f"\n{get_timestamp()} [状態遷移] 無操作時間（{limit_sec}秒）を超えました。ネットワーク通信量の監視を開始します。")
@@ -3757,6 +3943,13 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         cancel_reason = "telegram"
                                         break
 
+                                    # Parsec 接続が検知されたら即座に予告を中止して画面を点ける
+                                    _p_act_p, _ = parsec_monitor.poll(config)
+                                    if _p_act_p:
+                                        canceled = True
+                                        cancel_reason = "parsec"
+                                        break
+
                                     # 3. 保護条件の再評価 (5秒間隔): 予告開始後に発生した接続・処理もスリープを止める
                                     if time.monotonic() - protect_recheck_last >= 5.0:
                                         protect_recheck_last = time.monotonic()
@@ -3821,6 +4014,19 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         is_retrying = False
                                         retry_start_time = None
                                         has_sent_10min_warning = False
+                                        continue
+                                    elif cancel_reason == "parsec":
+                                        print(f"\n{get_timestamp()} [Parsec連動] 猶予期間中に Parsec 接続を検知したため、スリープを中止してモニターをONに戻します。")
+                                        turn_on_monitor()
+                                        state = 0
+                                        last_wakeup_time = time.time()
+                                        was_parsec_active = True
+                                        net_monitor.get_speed()
+                                        is_retrying = False
+                                        retry_start_time = None
+                                        has_sent_10min_warning = False
+                                        force_power_mode = None
+                                        extended_standby_limit = 0
                                         continue
                                     else:
                                         # 物理デバイス操作によるキャンセル：通常画面に復帰

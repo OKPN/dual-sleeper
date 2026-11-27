@@ -82,6 +82,9 @@ No complex installation or account registration required. It runs quietly in the
 | **Timed Task** | `timed_port_protection.enabled` | `false` | bool | Maximum grace period for background tasks (email fetch, etc.). |
 | | `timed_port_protection.ports` | `[993, 995]` | list | Remote destination port list (POP3s: 995, IMAPs: 993, etc.). |
 | | `timed_port_protection.max_duration_seconds` | `600` | sec | Max allowance duration after screen-off (10 mins; forces sleep only when solo, prioritizes normal rules if other traffic exists). |
+| **Parsec Wake** | `parsec_wake_protection.enabled` | `false` | bool | Automatically turn on monitor & keep awake while a Parsec client is connected; return to normal idle monitoring on disconnect. |
+| | `parsec_wake_protection.log_path` | `C:\ProgramData\Parsec\log.txt` | path | Path to Parsec host log file. |
+| | `parsec_wake_protection.stale_timeout_seconds` | `60` | sec | Inactivity timeout for cleaning up abnormal disconnects. |
 | **Notifications**| `discord_webhook_url` | `""` | URL | Discord Webhook URL for one-way alerts. |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | string | Telegram Bot Token and Chat ID for remote control and alerts. |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) one-tap wake-up URL. |
