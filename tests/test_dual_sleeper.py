@@ -671,5 +671,52 @@ class TestParsecMonitor(DualSleeperTestCase):
         self.assertEqual(mon.poll(self._cfg()), (False, set()))
 
 
+class TestTelegramInlineButtons(DualSleeperTestCase):
+    def test_build_sleep_pending_reply_markup_without_wol(self):
+        markup = self.ds.build_sleep_pending_reply_markup("")
+        rows = markup["inline_keyboard"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0]["callback_data"], "extend_sleep")
+
+    def test_build_sleep_pending_reply_markup_with_wol(self):
+        markup = self.ds.build_sleep_pending_reply_markup("https://example.com/wol?x=1")
+        rows = markup["inline_keyboard"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0]["callback_data"], "extend_sleep")
+        self.assertEqual(rows[1][0]["url"], "https://example.com/wol?x=1")
+
+    def test_handle_callback_extend_when_pending(self):
+        self.ds.is_sleep_pending = True
+        self.ds.telegram_extend_request = False
+        sent = []
+        answered = []
+        self.ds.send_telegram_notification = lambda tok, cid, msg, reply_markup=None: sent.append(msg)
+        self.ds.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
+
+        cb = {"id": "cb1", "data": "extend_sleep", "message": {"chat": {"id": 12345}}}
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
+
+        self.assertTrue(self.ds.telegram_extend_request)
+        self.assertEqual(answered[0][0], "cb1")
+        self.assertEqual(len(sent), 1)
+
+    def test_handle_callback_ignores_wrong_chat_or_expired_pending(self):
+        self.ds.is_sleep_pending = True
+        self.ds.telegram_extend_request = False
+        answered = []
+        self.ds.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
+
+        # 別チャットからは無視
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", {"id": "cb_bad", "data": "extend_sleep", "message": {"chat": {"id": 99999}}})
+        self.assertFalse(self.ds.telegram_extend_request)
+        self.assertEqual(answered, [])
+
+        # 予告期間終了後は延長せず案内のみ返す
+        self.ds.is_sleep_pending = False
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", {"id": "cb2", "data": "extend_sleep", "message": {"chat": {"id": 12345}}})
+        self.assertFalse(self.ds.telegram_extend_request)
+        self.assertEqual(answered[0][0], "cb2")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -700,17 +700,20 @@ def send_discord_notification(webhook_url, message):
     except Exception as e:
         print(f"\n{get_timestamp()} [警告] Discord通知の送信に失敗しました: {e}")
 
-def send_telegram_notification(bot_token, chat_id, message):
+def send_telegram_notification(bot_token, chat_id, message, reply_markup=None):
     """TelegramのBot APIを使ってメッセージを送信します。"""
     if not bot_token or not chat_id:
         return
         
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = json.dumps({
+    payload_dict = {
         "chat_id": chat_id,
         "text": message,
         "parse_mode": "Markdown"
-    }).encode("utf-8")
+    }
+    if reply_markup:
+        payload_dict["reply_markup"] = reply_markup
+    payload = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,
@@ -722,6 +725,35 @@ def send_telegram_notification(bot_token, chat_id, message):
             pass
     except Exception as e:
         print(f"\n{get_timestamp()} [警告] Telegram通知の送信に失敗しました: {e}")
+
+
+def answer_telegram_callback_query(bot_token, callback_query_id, text=""):
+    """Telegramインラインボタン押下時のコールバック応答を返します。"""
+    if not bot_token or not callback_query_id:
+        return
+    url = f"https://api.telegram.org/bot{bot_token}/answerCallbackQuery"
+    payload_dict = {"callback_query_id": callback_query_id}
+    if text:
+        payload_dict["text"] = text
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload_dict).encode("utf-8"),
+        headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except Exception:
+        pass
+
+
+def build_sleep_pending_reply_markup(wol_link_url=""):
+    """スリープ予告通知用のTelegramインラインキーボードを生成します。"""
+    buttons = [[{"text": "⏳ スリープを10分延長する", "callback_data": "extend_sleep"}]]
+    url = str(wol_link_url or "").strip()
+    if url.startswith(("http://", "https://")):
+        buttons.append([{"text": "🔗 PCを遠隔起動 (WoL)", "url": url}])
+    return {"inline_keyboard": buttons}
 
 def send_windows_desktop_notification(title: str, message: str):
     """Windows 10 / 11 のデスクトップ画面右下にトースト通知（ポップアップ）を表示します。"""
@@ -756,7 +788,7 @@ def send_windows_desktop_notification(title: str, message: str):
     except Exception as e:
         print(f"\n{get_timestamp()} [警告] Windowsデスクトップ通知の送信に失敗しました: {e}")
 
-def send_notifications(config, message, is_weather_alert=False, weather_title=None):
+def send_notifications(config, message, is_weather_alert=False, weather_title=None, telegram_reply_markup=None):
     """設定されているすべての通知サービス（Discord, Telegram, Windowsデスクトップ通知）にメッセージを送信します。"""
     # Discord
     webhook_url = config.get("discord_webhook_url", "")
@@ -767,7 +799,7 @@ def send_notifications(config, message, is_weather_alert=False, weather_title=No
     bot_token = config.get("telegram_bot_token", "")
     chat_id = config.get("telegram_chat_id", "")
     if bot_token and chat_id:
-        send_telegram_notification(bot_token, chat_id, message)
+        send_telegram_notification(bot_token, chat_id, message, reply_markup=telegram_reply_markup)
 
     # Windows デスクトップトースト通知 (desktop_notification: "weather_only", "all", "off")
     desktop_setting = config.get("desktop_notification", "weather_only")
@@ -2217,6 +2249,30 @@ def hotkey_worker():
     except Exception as e:
         print(f"[警告] ホットキー監視スレッドでエラーが発生しました: {e}")
 
+def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
+    """Telegramインラインボタン押下時のコールバックイベントを処理します。"""
+    global telegram_extend_request
+    if not isinstance(cb, dict):
+        return
+    cb_msg = cb.get("message") or {}
+    sender_chat_id = str((cb_msg.get("chat") or {}).get("id", "") or (cb.get("from") or {}).get("id", ""))
+    if sender_chat_id != str(chat_id):
+        return
+
+    cb_id = cb.get("id", "")
+    cb_data = cb.get("data", "")
+    if cb_data == "extend_sleep":
+        if is_sleep_pending:
+            with state_lock:
+                telegram_extend_request = True
+            answer_telegram_callback_query(bot_token, cb_id, "⏳ スリープ移行を10分間延長しました！")
+            reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に10分間延長しました。(モニター消灯状態維持)"
+            print(f"\n{get_timestamp()} [リモート設定] Telegramの延長ボタンが押されたため、スリープ移行を10分間延長します。")
+            send_telegram_notification(bot_token, chat_id, reply_text)
+        else:
+            answer_telegram_callback_query(bot_token, cb_id, "ℹ️ すでに延長済み、または予告期間が終了しています。")
+
+
 def telegram_worker(bot_token, chat_id, pc_name):
     """Telegramのロングポーリング受信を専門に行う非同期ワーカースレッドです。"""
     global force_power_mode, telegram_offset
@@ -2249,7 +2305,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
             payload = {
                 "offset": telegram_offset,
                 "timeout": 30, # 30秒間Telegramサーバー側で接続を維持（ロングポーリング）
-                "allowed_updates": ["message"]
+                "allowed_updates": ["message", "callback_query"]
             }
             req = urllib.request.Request(
                 url,
@@ -2265,6 +2321,10 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     
                 for update in res_data.get("result", []):
                     telegram_offset = update["update_id"] + 1
+                    cb = update.get("callback_query")
+                    if cb:
+                        _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb)
+                        continue
                     message = update.get("message")
                     if not message:
                         continue
@@ -3915,7 +3975,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     f"🔔 **[{pc_name}] まもなく {mode_name} に移行します。**\n"
                                     f"({mode_desc})\n\n"
                                     f"{status_details_msg}{weather_clear_msg}\n\n"
-                                    f"{pending_sec}秒以内に何か文字、数字を送信すると、移行を一時的に10分間延長（モニター消灯状態維持）します。{wol_msg_part}"
+                                    f"{pending_sec}秒以内に下の「延長」ボタンをタップ（または何か文字・数字を送信）すると、移行を一時的に10分間延長（モニター消灯状態維持）します。{wol_msg_part}",
+                                    telegram_reply_markup=build_sleep_pending_reply_markup(wol_link_url)
                                 )
                                 
                                 # 猶予期間中の割り込み（操作検知）の監視
