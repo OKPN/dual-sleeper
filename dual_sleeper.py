@@ -1891,6 +1891,87 @@ def check_windows_update_active(cfg=None, process_iter_fn=None):
     return bool(active_names), active_names
 
 
+def evaluate_state2_network_filter(
+    speed,
+    dynamic_net_limit,
+    high_net_limit,
+    now_mono,
+    high_net_continue_start_time,
+    mid_net_first_reset_time,
+    has_tp_conn=False,
+    net_reset_duration_sec=15.0,
+    mid_net_max_grace_sec=1200.0,
+):
+    """State 2 における一般通信スパイク除外(入口)＆中速通信タイムアウト天井(出口)を判定する。
+
+    戻り値 dict:
+      - is_net_busy: bool (瞬間速度 speed が動的上限を超えているか)
+      - high_net_continue_start_time: float | None
+      - mid_net_first_reset_time: float | None
+      - should_reset_timer: bool (タイマーをリセットすべきか)
+      - mid_net_expired: bool (中速通信の延長上限に達したか)
+      - high_traffic_override: bool (high_net_limit 以上で通常保護優先)
+    """
+    is_net_busy = speed > dynamic_net_limit
+    if not is_net_busy:
+        return {
+            "is_net_busy": False,
+            "high_net_continue_start_time": None,
+            "mid_net_first_reset_time": mid_net_first_reset_time,
+            "should_reset_timer": False,
+            "mid_net_expired": False,
+            "high_traffic_override": False,
+        }
+
+    if high_net_continue_start_time is None:
+        high_net_continue_start_time = now_mono
+
+    required_dur = 3.0 if has_tp_conn else max(0.0, float(net_reset_duration_sec))
+    if (now_mono - high_net_continue_start_time) < required_dur:
+        return {
+            "is_net_busy": True,
+            "high_net_continue_start_time": high_net_continue_start_time,
+            "mid_net_first_reset_time": mid_net_first_reset_time,
+            "should_reset_timer": False,
+            "mid_net_expired": False,
+            "high_traffic_override": False,
+        }
+
+    # 625 KB/s 以上の高トラフィックはタイムアウト天井の適用外（常に保護）
+    if speed >= high_net_limit:
+        return {
+            "is_net_busy": True,
+            "high_net_continue_start_time": high_net_continue_start_time,
+            "mid_net_first_reset_time": mid_net_first_reset_time,
+            "should_reset_timer": True,
+            "mid_net_expired": False,
+            "high_traffic_override": True,
+        }
+
+    # 一般の中速通信 (< high_net_limit) かつ時限ポートでない場合のタイムアウト天井チェック
+    if not has_tp_conn and mid_net_max_grace_sec > 0:
+        if mid_net_first_reset_time is None:
+            mid_net_first_reset_time = now_mono
+        if (now_mono - mid_net_first_reset_time) >= mid_net_max_grace_sec:
+            return {
+                "is_net_busy": True,
+                "high_net_continue_start_time": high_net_continue_start_time,
+                "mid_net_first_reset_time": mid_net_first_reset_time,
+                "should_reset_timer": False,
+                "mid_net_expired": True,
+                "high_traffic_override": False,
+            }
+
+    return {
+        "is_net_busy": True,
+        "high_net_continue_start_time": high_net_continue_start_time,
+        "mid_net_first_reset_time": mid_net_first_reset_time,
+        "should_reset_timer": True,
+        "mid_net_expired": False,
+        "high_traffic_override": False,
+    }
+
+
 class NetworkMonitor:
     def __init__(self):
         self.last_io_by_nic = self._get_filtered_io()
@@ -2026,6 +2107,8 @@ def load_config():
         "network_limit_kbs": 30.0,
         "high_network_limit_kbs": 625.0,
         "dynamic_network_margin_kbs": 30.0,
+        "state2_net_reset_duration_seconds": 15,
+        "state2_mid_net_max_grace_seconds": 1200,
         "keep_awake_window_titles": ["youtube:20", "twitch", "zoom:60", "obs:360"],
         "server_mode": "off",
         "server_mode_standby_delay_seconds": 600,
@@ -2956,6 +3039,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     # 時限ポート保護用変数 (メール吸い上げ等の最大猶予制御)
     timed_port_first_active_time = None
     timed_port_notified_expired = False
+    state2_mid_net_first_reset_time = None
+    state2_mid_net_notified_expired = False
     last_game_server_active_time = 0.0
     last_protection_source = "game"
     
@@ -3051,6 +3136,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             state = 2
                             last_mouse_x, last_mouse_y = get_mouse_position()
                             low_net_standby_start_time = None
+                            state2_mid_net_first_reset_time = None
+                            state2_mid_net_notified_expired = False
                     break # インナーループを出てメイン処理へ
 
                 # 常に非同期でローカルのキーボード入力をチェック (即時反映)
@@ -3233,6 +3320,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     force_power_mode = None
                     media_force_on_until = 0
                     current_media_force_until = 0.0
+                    timed_port_first_active_time = None
+                    timed_port_notified_expired = False
+                    state2_mid_net_first_reset_time = None
+                    state2_mid_net_notified_expired = False
                     print(f"\n{get_timestamp()} [Parsec連動] 🖥️ Parsec 接続検知 ({clients_str}) のためモニターを点灯し、通常状態 (State 0) を維持します。")
                 last_wakeup_time = time.time()
                 was_parsec_active = True
@@ -3647,6 +3738,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 state = 2
                 last_mouse_x, last_mouse_y = get_mouse_position()
                 low_net_standby_start_time = None
+                state2_mid_net_first_reset_time = None
+                state2_mid_net_notified_expired = False
                 continue
             
             if state == 0:
@@ -3709,6 +3802,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             state = 2
                             last_mouse_x, last_mouse_y = get_mouse_position()
                             low_net_standby_start_time = None
+                            state2_mid_net_first_reset_time = None
+                            state2_mid_net_notified_expired = False
                             continue
 
                     # 通常のState 1：監視中にユーザーが操作を再開したら通常状態に戻る
@@ -3752,6 +3847,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         state = 2
                         last_mouse_x, last_mouse_y = get_mouse_position()
                         low_net_standby_start_time = None # スタンバイ監視用タイマーを初期化
+                        state2_mid_net_first_reset_time = None
+                        state2_mid_net_notified_expired = False
                 else:
                     # 通信量がしきい値を超えたら計測タイマーをリセット（動画バッファ通信等による点灯維持）
                     if low_net_start_time is not None:
@@ -3781,6 +3878,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     extended_standby_limit = 0 # 復帰時は一時延長を解除
                     timed_port_first_active_time = None
                     timed_port_notified_expired = False
+                    state2_mid_net_first_reset_time = None
+                    state2_mid_net_notified_expired = False
                     continue
 
                 # 2. スタンバイ判定のためのネットワーク監視、GPU監視、ゲームサーバー保護およびオーディオセッション監視
@@ -3839,10 +3938,27 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         timed_port_first_active_time = None
                         timed_port_notified_expired = False
 
-                    # 生速度 (speed) または 移動中央値 (median_sp) が動的上限を超えているか判定
-                    is_net_busy = (speed > dynamic_net_limit or median_sp > dynamic_net_limit)
+                    # 【入口フィルター & 最終フィルター】
+                    # 1. 瞬間速度 speed 自体が指定秒数(初期値15秒)連続で動的上限を超えた時のみリセット（移動中央値の残像リセットを廃止）
+                    # 2. high_net_limit 未満の一般中速通信のみで state2_mid_net_max_grace_seconds(初期値20分)以上引き止められた場合はスリープへ進める
+                    _net_reset_dur = float(config.get("state2_net_reset_duration_seconds", 15))
+                    _mid_net_grace = float(config.get("state2_mid_net_max_grace_seconds", 1200))
+                    _f_res = evaluate_state2_network_filter(
+                        speed=speed,
+                        dynamic_net_limit=dynamic_net_limit,
+                        high_net_limit=high_net_limit,
+                        now_mono=time.monotonic(),
+                        high_net_continue_start_time=high_net_continue_start_time,
+                        mid_net_first_reset_time=state2_mid_net_first_reset_time,
+                        has_tp_conn=has_tp_conn,
+                        net_reset_duration_sec=_net_reset_dur,
+                        mid_net_max_grace_sec=_mid_net_grace,
+                    )
+                    is_net_busy = _f_res["is_net_busy"]
+                    high_net_continue_start_time = _f_res["high_net_continue_start_time"]
+                    state2_mid_net_first_reset_time = _f_res["mid_net_first_reset_time"]
                     
-                    # 消灯中に「ゲームサーバープレイヤー接続」「持続通信（3秒以上）」または「WASAPI オーディオストリーム（通話等）」を検知した場合
+                    # 消灯中に「ゲームサーバープレイヤー接続」「連続持続通信」または「WASAPI オーディオストリーム（通話等）」を検知した場合
                     if is_gs_latched or is_net_busy or is_audio_active:
                         if is_gs_latched:
                             # 保護セッション接続中：スリープ絶対無効化・タイマー即時リセット
@@ -3864,33 +3980,33 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             low_net_standby_start_time = time.monotonic()
                             restore_original_power_scheme()
                             high_net_continue_start_time = None
-                        else:
-                            # 3秒持続確認タイマー（0.1秒の一瞬のノイズは無視し、3秒間連続通信でしっかり捕捉）
-                            if high_net_continue_start_time is None:
-                                high_net_continue_start_time = time.monotonic()
-                            elif time.monotonic() - high_net_continue_start_time >= 3.0:
-                                # 【時限ポート単独通信 ＆ 猶予満了判定】
-                                # 条件: 時限ポート接続中 かつ 10分満了 かつ 高トラフィック(Steam等の別DL)ではない単独通信
-                                is_timed_port_solo_expired = has_tp_conn and is_timed_port_expired and (speed < high_net_limit)
-                                
-                                if is_timed_port_solo_expired:
-                                    # メール吸い上げ単独の満了なので、スリープタイマーをリセットせずスリープ待機へ進める！
-                                    if not timed_port_notified_expired:
-                                        print(f"\n{get_timestamp()} [時限猶予満了] ⏱️ 時限タスク単独通信 (ポート: {tp_ports_str}) の最大猶予時間 ({int(tp_max_sec)}秒) に達しました。単独処理のためスリープ待機へ移行します。")
-                                        timed_port_notified_expired = True
-                                else:
-                                    # 他の通信がある場合（高トラフィック >= high_net_limit）や、時限満了前は従来ルールを優先してリセット！
-                                    if low_net_standby_start_time is not None:
-                                        if speed >= high_net_limit and is_timed_port_expired:
-                                            print(f"\n{get_timestamp()} [タイマーリセット] 📡 高トラフィック ({speed:.1f} KB/s >= {high_net_limit:.1f} KB/s) を検知したため、別通信を最優先してスリープタイマーをリセットしました。")
-                                        elif has_tp_conn and not is_timed_port_expired:
-                                            rem_tp = max(0, int(tp_max_sec - (time.monotonic() - timed_port_first_active_time)))
-                                            rem_tp_str = f"{rem_tp // 60}分{rem_tp % 60}秒" if rem_tp >= 60 else f"{rem_tp}秒"
-                                            print(f"\n{get_timestamp()} [タイマーリセット] 📥 時限タスク通信 (ポート: {tp_ports_str} / 残り猶予: {rem_tp_str}) を検知したためスリープタイマーをリセットしました。")
-                                        else:
-                                            print(f"\n{get_timestamp()} [タイマーリセット] 🔄 持続通信 ({speed:.1f} > 上限 {dynamic_net_limit:.1f} KB/s [ベース{base_sp:.1f}+マージン{margin_kbs:.1f}]) を3秒間継続検知したためスリープタイマーをリセットしました。")
-                                    low_net_standby_start_time = time.monotonic()
-                                    restore_original_power_scheme()
+                        elif _f_res["should_reset_timer"]:
+                            # 【時限ポート単独通信 ＆ 猶予満了判定】
+                            # 条件: 時限ポート接続中 かつ 10分満了 かつ 高トラフィック(Steam等の別DL)ではない単独通信
+                            is_timed_port_solo_expired = has_tp_conn and is_timed_port_expired and (speed < high_net_limit)
+                            
+                            if is_timed_port_solo_expired:
+                                # メール吸い上げ単独の満了なので、スリープタイマーをリセットせずスリープ待機へ進める！
+                                if not timed_port_notified_expired:
+                                    print(f"\n{get_timestamp()} [時限猶予満了] ⏱️ 時限タスク単独通信 (ポート: {tp_ports_str}) の最大猶予時間 ({int(tp_max_sec)}秒) に達しました。単独処理のためスリープ待機へ移行します。")
+                                    timed_port_notified_expired = True
+                            else:
+                                # 他の通信がある場合（高トラフィック >= high_net_limit）や、時限満了前・中速上限内はタイマーリセット
+                                if low_net_standby_start_time is not None:
+                                    if speed >= high_net_limit and is_timed_port_expired:
+                                        print(f"\n{get_timestamp()} [タイマーリセット] 📡 高トラフィック ({speed:.1f} KB/s >= {high_net_limit:.1f} KB/s) を検知したため、別通信を最優先してスリープタイマーをリセットしました。")
+                                    elif has_tp_conn and not is_timed_port_expired:
+                                        rem_tp = max(0, int(tp_max_sec - (time.monotonic() - timed_port_first_active_time)))
+                                        rem_tp_str = f"{rem_tp // 60}分{rem_tp % 60}秒" if rem_tp >= 60 else f"{rem_tp}秒"
+                                        print(f"\n{get_timestamp()} [タイマーリセット] 📥 時限タスク通信 (ポート: {tp_ports_str} / 残り猶予: {rem_tp_str}) を検知したためスリープタイマーをリセットしました。")
+                                    else:
+                                        print(f"\n{get_timestamp()} [タイマーリセット] 🔄 連続持続通信 ({speed:.1f} > 上限 {dynamic_net_limit:.1f} KB/s [ベース{base_sp:.1f}+マージン{margin_kbs:.1f}]) を {int(_net_reset_dur)}秒間継続検知したためスリープタイマーをリセットしました。")
+                                low_net_standby_start_time = time.monotonic()
+                                restore_original_power_scheme()
+                        elif _f_res["mid_net_expired"]:
+                            if not state2_mid_net_notified_expired:
+                                print(f"\n{get_timestamp()} [ノイズ通信上限] ⏱️ 中速バックグラウンド通信 (< {high_net_limit:.1f} KB/s) による延長上限 ({int(_mid_net_grace)}秒) に達しました。スリープ待機へ移行します。")
+                                state2_mid_net_notified_expired = True
                     else:
                         high_net_continue_start_time = None
 

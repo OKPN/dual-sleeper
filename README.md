@@ -83,6 +83,8 @@
 | **通信判定** | `network_limit_kbs` | `30.0` | KB/s | **消灯前(State 1)** の通信判定しきい値（未登録動画の点灯維持用）。 |
 | | `dynamic_network_margin_kbs` | `30.0` | KB/s | **消灯中(State 2)** の動的ベースライン通信量に加算するマージン速度。 |
 | | `high_network_limit_kbs` | `625.0` | KB/s | 配信中などの高トラフィックとみなす保護しきい値（5 Mbps相当）。 |
+| | `state2_net_reset_duration_seconds` | `15` | 秒 | **消灯中(State 2)** に瞬間速度が連続して上限を超えたとみなす必要秒数（スパイク除去）。 |
+| | `state2_mid_net_max_grace_seconds` | `1200` | 秒 | **消灯中(State 2)** の一般中速通信（`high_network_limit_kbs`未満）による延長上限時間（20分、0で無制限）。 |
 | **ゲーム保護** | `game_server_protection.enabled` | `false` | bool | パルワールド等のゲーム専用ポート監視保護（初期無効）。 |
 | | `game_server_protection.ports` | `[8211, 2283]` | 配列/数値 | プレイヤー接続を物理監視する対象ポート番号リスト。 |
 | **時限タスク** | `timed_port_protection.enabled` | `false` | bool | バックグラウンド時限通信タスク（メール吸い上げ等）の最大猶予制御。 |

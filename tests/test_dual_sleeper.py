@@ -765,5 +765,41 @@ class TestWindowsUpdateProtection(DualSleeperTestCase):
         self.assertEqual(names, [])
 
 
+class TestState2NetworkFilter(DualSleeperTestCase):
+    def test_spike_does_not_reset_and_drop_clears_timer(self):
+        # t=100: 瞬間スパイク 342 KB/s ➔ まだ15秒連続していないのでリセットしない
+        r1 = self.ds.evaluate_state2_network_filter(342.0, 35.0, 625.0, 100.0, None, None)
+        self.assertFalse(r1["should_reset_timer"])
+        self.assertEqual(r1["high_net_continue_start_time"], 100.0)
+
+        # t=105: 500 KB/s (連続5秒) ➔ まだ15秒未満なのでリセットしない
+        r2 = self.ds.evaluate_state2_network_filter(500.0, 35.0, 625.0, 105.0, r1["high_net_continue_start_time"], r1["mid_net_first_reset_time"])
+        self.assertFalse(r2["should_reset_timer"])
+
+        # t=110: 6.4 KB/s に落ちた ➔ 継続タイマーがクリアされリセットなし
+        r3 = self.ds.evaluate_state2_network_filter(6.4, 35.0, 625.0, 110.0, r2["high_net_continue_start_time"], r2["mid_net_first_reset_time"])
+        self.assertFalse(r3["should_reset_timer"])
+        self.assertIsNone(r3["high_net_continue_start_time"])
+
+    def test_sustained_15s_resets_and_mid_net_grace_expires_after_20min(self):
+        # 15秒連続で超過すればリセットされ、mid_net_first_reset_time が記録される
+        r0 = self.ds.evaluate_state2_network_filter(200.0, 35.0, 625.0, 1000.0, None, None)
+        r1 = self.ds.evaluate_state2_network_filter(200.0, 35.0, 625.0, 1015.0, r0["high_net_continue_start_time"], r0["mid_net_first_reset_time"])
+        self.assertTrue(r1["should_reset_timer"])
+        self.assertFalse(r1["mid_net_expired"])
+        self.assertEqual(r1["mid_net_first_reset_time"], 1015.0)
+
+        # 1200秒(20分)経過後は中速通信 (<625) ではリセットせず mid_net_expired=True
+        r2 = self.ds.evaluate_state2_network_filter(200.0, 35.0, 625.0, 2215.0, r1["high_net_continue_start_time"], r1["mid_net_first_reset_time"])
+        self.assertFalse(r2["should_reset_timer"])
+        self.assertTrue(r2["mid_net_expired"])
+
+        # 一方、625 KB/s 以上の高トラフィック(本物のDL/配信)は20分以降も保護される
+        r3 = self.ds.evaluate_state2_network_filter(800.0, 35.0, 625.0, 2220.0, r2["high_net_continue_start_time"], r2["mid_net_first_reset_time"])
+        self.assertTrue(r3["should_reset_timer"])
+        self.assertTrue(r3["high_traffic_override"])
+        self.assertFalse(r3["mid_net_expired"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

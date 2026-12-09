@@ -77,6 +77,8 @@ No complex installation or account registration required. It runs quietly in the
 | **Network** | `network_limit_kbs` | `30.0` | KB/s | **State 1** fixed network limit for unlisted video stream protection. |
 | | `dynamic_network_margin_kbs` | `30.0` | KB/s | **State 2** margin added above dynamic baseline network speed. |
 | | `high_network_limit_kbs` | `625.0` | KB/s | High-traffic threshold for streaming (5 Mbps equivalent). |
+| | `state2_net_reset_duration_seconds` | `15` | sec | Consecutive seconds instantaneous speed must exceed limit in **State 2** to reset standby (spike filter). |
+| | `state2_mid_net_max_grace_seconds` | `1200` | sec | Max extension cap in **State 2** for mid-speed background traffic below `high_network_limit_kbs` (20 min; 0=unlimited). |
 | **Game Server**| `game_server_protection.enabled` | `false` | bool | Enable active port connection protection (Palworld, Minecraft, etc.). |
 | | `game_server_protection.ports` | `[8211, 2283]` | array/int | Target port list to physically monitor active player connections. |
 | **Timed Task** | `timed_port_protection.enabled` | `false` | bool | Maximum grace period for background tasks (email fetch, etc.). |
