@@ -1366,7 +1366,7 @@ def get_local_ip_set():
     _LOCAL_IP_CACHE["time"] = now
     return set(ips)
 
-def check_game_server_port(ports_input):
+def check_game_server_port(ports_input, conns=None):
     """指定された1つまたは複数のポートに外部からのアクティブな接続が存在するか判定します（自PC自身からの接続は全自動で除外）。"""
     if ports_input is None:
         return False, 0, ""
@@ -1398,7 +1398,8 @@ def check_game_server_port(ports_input):
     #    UDP に接続状態の概念はないため、状態 NONE のソケットは従来どおり数える。
     psutil_completed = False
     try:
-        conns = psutil.net_connections(kind='all')
+        if conns is None:
+            conns = psutil.net_connections(kind='all')
         for c in conns:
             if c.laddr and c.laddr.port in target_ports:
                 conn_status = getattr(c, "status", None)
@@ -1446,7 +1447,7 @@ def check_game_server_port(ports_input):
 
     return False, 0, ports_str
 
-def check_remote_ports_active(ports_input):
+def check_remote_ports_active(ports_input, conns=None):
     """指定された1つまたは複数のリモート（外部宛先）ポート（例: 993, 995）へのアクティブなTCP接続が存在するか判定します。"""
     if ports_input is None:
         return False, 0, ""
@@ -1474,9 +1475,10 @@ def check_remote_ports_active(ports_input):
     # 1. psutil によるソケット検査 (TCP)
     psutil_completed = False
     try:
-        conns = psutil.net_connections(kind='tcp')
+        if conns is None:
+            conns = psutil.net_connections(kind='tcp')
         for c in conns:
-            if c.status == 'ESTABLISHED' and c.raddr:
+            if getattr(c, "status", None) == 'ESTABLISHED' and c.raddr:
                 r_port = None
                 if hasattr(c.raddr, 'port'):
                     r_port = c.raddr.port
@@ -3033,7 +3035,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     game_gpu_idle_start_time = None
     ai_gpu_idle_start_time = None
     cpu_heavy_start_time = None
-    last_wakeup_time = time.monotonic()
+    last_wakeup_time = time.time()
     last_controller_input_time = 0.0
     
     # 時限ポート保護用変数 (メール吸い上げ等の最大猶予制御)
@@ -3504,7 +3506,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 # GPUステータスの更新
                 gpu_limit = config.get("gpu_limit_percent", 0)
                 gpu_procs = config.get("gpu_protect_processes", [])
-                gpu_util, gpu_protect_active = get_gpu_status(gpu_procs)
+                gpu_min_vram_mb = config.get("gpu_protect_min_vram_mb", 500)
+                gpu_util, gpu_protect_active = get_gpu_status(gpu_procs, min_vram_mb=gpu_min_vram_mb)
                 current_gpu_util = gpu_util
                 
                 mode_status = f" | 予約: {force_power_mode.upper() if force_power_mode else 'なし'}"
@@ -3566,11 +3569,13 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             except Exception:
                 current_cpu_util = 0.0
 
-            # WASAPI オーディオセッション（Discord/LINE等の通話・音声ストリーム）のチェック
-            is_audio_active = is_audio_session_active()
-
-            # Windows Update 適用・インストールプロセス (TiWorker.exe 等) のチェック
-            is_win_update_active, win_update_procs = check_windows_update_active(config)
+            # WASAPI オーディオセッション・Windows Update 適用プロセスは State 2 (消灯中) のみ監視して無駄な呼び出しを省く
+            if state == 2:
+                is_audio_active = is_audio_session_active()
+                is_win_update_active, win_update_procs = check_windows_update_active(config)
+            else:
+                is_audio_active = False
+                is_win_update_active, win_update_procs = False, []
 
             # 判定状態(current_status_reason)の動的算出（Telegram/コンソール共通）
             is_gpu_busy_with_python = (gpu_limit > 0 and gpu_util >= gpu_limit and gpu_protect_active)
@@ -3634,8 +3639,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 if p_cfg.get("high_performance_on_cpu", False):
                     if current_cpu_util >= cpu_thresh:
                         if cpu_heavy_start_time is None:
-                            cpu_heavy_start_time = time.time()
-                        elif time.time() - cpu_heavy_start_time >= cpu_dur_limit:
+                            cpu_heavy_start_time = time.monotonic()
+                        elif time.monotonic() - cpu_heavy_start_time >= cpu_dur_limit:
                             is_cpu_heavy = True
                     else:
                         cpu_heavy_start_time = None
@@ -3682,8 +3687,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 else:
                     if is_cpu_plan_applied:
                         if cpu_heavy_start_time is None:
-                            cpu_heavy_start_time = time.time()
-                        elif time.time() - cpu_heavy_start_time >= 5.0:
+                            cpu_heavy_start_time = time.monotonic()
+                        elif time.monotonic() - cpu_heavy_start_time >= 5.0:
                             restore_original_power_scheme()
                             cpu_heavy_start_time = None
                     elif is_ai_plan_applied:
@@ -3695,8 +3700,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             ai_gpu_idle_start_time = None
                     elif is_ultimate_plan_applied:
                         if game_gpu_idle_start_time is None:
-                            game_gpu_idle_start_time = time.time()
-                        elif time.time() - game_gpu_idle_start_time >= 5.0:
+                            game_gpu_idle_start_time = time.monotonic()
+                        elif time.monotonic() - game_gpu_idle_start_time >= 5.0:
                             restore_original_power_scheme()
                             game_gpu_idle_start_time = None
 
@@ -3887,7 +3892,21 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     gs_cfg = config.get("game_server_protection", {})
                     gs_enabled = isinstance(gs_cfg, dict) and gs_cfg.get("enabled", False)
                     gs_port_input = gs_cfg.get("ports", gs_cfg.get("port", 8211)) if isinstance(gs_cfg, dict) else 8211
-                    has_game_player, p_count, p_ports_str = check_game_server_port(gs_port_input) if gs_enabled else (False, 0, "")
+
+                    tp_cfg = config.get("timed_port_protection", {})
+                    tp_enabled = isinstance(tp_cfg, dict) and tp_cfg.get("enabled", False)
+                    tp_ports = tp_cfg.get("ports", [993, 995]) if tp_enabled else []
+                    tp_max_sec = float(tp_cfg.get("max_duration_seconds", 600))
+
+                    # State 2 でソケットテーブル走査が必要な場合は 1 回だけ取得して使い回す
+                    _shared_conns = None
+                    if gs_enabled or (tp_enabled and tp_ports):
+                        try:
+                            _shared_conns = psutil.net_connections(kind='all')
+                        except Exception:
+                            _shared_conns = None
+
+                    has_game_player, p_count, p_ports_str = check_game_server_port(gs_port_input, conns=_shared_conns) if gs_enabled else (False, 0, "")
 
                     # WSL SSH 保護 (Windows の TCP テーブルに WSL 接続は現れないため、ディストロ内の ss で判定)
                     wsl_cfg = config.get("wsl_ssh_protection", {})
@@ -3917,15 +3936,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     median_sp = net_monitor.get_median_speed()
                     
                     # 時限ポート保護判定 (timed_port_protection: 例 993, 995 メール吸い上げ等)
-                    tp_cfg = config.get("timed_port_protection", {})
-                    tp_enabled = isinstance(tp_cfg, dict) and tp_cfg.get("enabled", False)
-                    tp_ports = tp_cfg.get("ports", [993, 995]) if tp_enabled else []
-                    tp_max_sec = float(tp_cfg.get("max_duration_seconds", 600))
-                    
                     has_tp_conn = False
                     tp_ports_str = ""
                     if tp_enabled and tp_ports:
-                        has_tp_conn, tp_count, tp_ports_str = check_remote_ports_active(tp_ports)
+                        has_tp_conn, tp_count, tp_ports_str = check_remote_ports_active(tp_ports, conns=_shared_conns)
 
                     is_timed_port_expired = False
                     if tp_enabled and has_tp_conn:
