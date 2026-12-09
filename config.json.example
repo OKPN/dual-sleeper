@@ -101,5 +101,14 @@
     "enabled": false,
     "log_path": "C:\\ProgramData\\Parsec\\log.txt",
     "stale_timeout_seconds": 60
+  },
+  "windows_update_protection": {
+    "enabled": true,
+    "processes": [
+      "tiworker.exe",
+      "trustedinstaller.exe",
+      "mousocoreworker.exe"
+    ],
+    "min_cpu_delta_seconds": 0.05
   }
 }

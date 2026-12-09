@@ -85,6 +85,9 @@ No complex installation or account registration required. It runs quietly in the
 | **Parsec Wake** | `parsec_wake_protection.enabled` | `false` | bool | Automatically turn on monitor & keep awake while a Parsec client is connected; return to normal idle monitoring on disconnect. |
 | | `parsec_wake_protection.log_path` | `C:\ProgramData\Parsec\log.txt` | path | Path to Parsec host log file. |
 | | `parsec_wake_protection.stale_timeout_seconds` | `60` | sec | Inactivity timeout for cleaning up abnormal disconnects. |
+| **WU Protect** | `windows_update_protection.enabled` | `true` | bool | Dedicated guard blocking sleep while Windows Update installer processes (`TiWorker.exe`, etc.) are active (enabled by default). |
+| | `windows_update_protection.processes` | `["tiworker.exe", ...]` | list | Target Windows Update executable names to monitor. |
+| | `windows_update_protection.min_cpu_delta_seconds` | `0.05` | sec | Minimum CPU time delta per cycle to consider active. |
 | **Notifications**| `discord_webhook_url` | `""` | URL | Discord Webhook URL for one-way alerts. |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | string | Telegram Bot Token and Chat ID for remote control and alerts. |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) one-tap wake-up URL. |

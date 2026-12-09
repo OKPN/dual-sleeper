@@ -718,5 +718,52 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.assertEqual(answered[0][0], "cb2")
 
 
+class TestWindowsUpdateProtection(DualSleeperTestCase):
+    def _fake_iter(self, entries):
+        ct_cls = namedtuple("CpuTimes", ["user", "system"])
+        class FakeProc:
+            def __init__(self, pid, name, cpu_sec):
+                self.info = {"pid": pid, "name": name, "cpu_times": ct_cls(cpu_sec, 0.0)}
+        return lambda attrs=None: [FakeProc(p, n, c) for p, n, c in entries]
+
+    def test_disabled_returns_inactive(self):
+        cfg = {"windows_update_protection": {"enabled": False}}
+        active, names = self.ds.check_windows_update_active(
+            cfg, process_iter_fn=self._fake_iter([(100, "TiWorker.exe", 5.0)])
+        )
+        self.assertFalse(active)
+        self.assertEqual(names, [])
+
+    def test_first_seen_protects_and_requires_cpu_delta_thereafter(self):
+        cfg = {"windows_update_protection": {"enabled": True, "min_cpu_delta_seconds": 0.05}}
+        # 1回目: 初回検出は起動直後の取り逃がし防止のため保護
+        active1, names1 = self.ds.check_windows_update_active(
+            cfg, process_iter_fn=self._fake_iter([(101, "TiWorker.exe", 1.0)])
+        )
+        self.assertTrue(active1)
+        self.assertEqual(names1, ["TiWorker.exe"])
+
+        # 2回目: CPU時間が進んでいるので保護継続
+        active2, names2 = self.ds.check_windows_update_active(
+            cfg, process_iter_fn=self._fake_iter([(101, "TiWorker.exe", 1.2)])
+        )
+        self.assertTrue(active2)
+
+        # 3回目: CPU時間が全く増えていない(0%アイドル残骸)なら保護解除
+        active3, names3 = self.ds.check_windows_update_active(
+            cfg, process_iter_fn=self._fake_iter([(101, "TiWorker.exe", 1.2)])
+        )
+        self.assertFalse(active3)
+        self.assertEqual(names3, [])
+
+    def test_unrelated_process_ignored(self):
+        cfg = {"windows_update_protection": {"enabled": True}}
+        active, names = self.ds.check_windows_update_active(
+            cfg, process_iter_fn=self._fake_iter([(200, "notepad.exe", 10.0)])
+        )
+        self.assertFalse(active)
+        self.assertEqual(names, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

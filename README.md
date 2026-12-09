@@ -91,6 +91,9 @@
 | **Parsec連動** | `parsec_wake_protection.enabled` | `false` | bool | Parsec 接続を検知したらモニターを自動点灯して通常状態に保ち、切断後に通常監視へ戻す（初期無効）。 |
 | | `parsec_wake_protection.log_path` | `C:\ProgramData\Parsec\log.txt` | パス | 監視する Parsec ホストログのパス。 |
 | | `parsec_wake_protection.stale_timeout_seconds` | `60` | 秒 | 異常切断ガード用の無更新タイムアウト秒数。 |
+| **WU保護** | `windows_update_protection.enabled` | `true` | bool | Windows Update インストール系プロセス（`TiWorker.exe` 等）の稼働中にスリープを絶対阻止する専用ガード（初期有効）。 |
+| | `windows_update_protection.processes` | `["tiworker.exe", ...]` | 配列 | 監視対象の Windows Update 実行プロセス名リスト。 |
+| | `windows_update_protection.min_cpu_delta_seconds` | `0.05` | 秒 | アクティブ稼働とみなす最小CPU時間増加量。 |
 | **通知・遠隔** | `discord_webhook_url` | `""` | URL | Discord Webhook URL。 |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | 文字列 | Telegram Bot 連携トークン ＆ チャットID。 |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) による PC 遠隔起動 URL。 |

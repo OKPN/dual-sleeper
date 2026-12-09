@@ -1826,6 +1826,71 @@ class ParsecMonitor:
         return bool(self._active_clients), set(self._active_clients)
 
 
+_WIN_UPDATE_CPU_SAMPLES = {}
+_DEFAULT_WIN_UPDATE_PROCS = ("tiworker.exe", "trustedinstaller.exe", "mousocoreworker.exe")
+
+
+def check_windows_update_active(cfg=None, process_iter_fn=None):
+    """Windows Update の適用・インストール系プロセスがアクティブに動作中か判定します。
+
+    対象プロセスが存在し、初回検出または前回確認時から一定以上のCPU時間(min_cpu_delta_seconds)を
+    消費している場合のみ (True, [プロセス名リスト]) を返します。
+    """
+    wu_cfg = cfg.get("windows_update_protection", {}) if isinstance(cfg, dict) else {}
+    if isinstance(wu_cfg, dict) and not wu_cfg.get("enabled", True):
+        _WIN_UPDATE_CPU_SAMPLES.clear()
+        return False, []
+
+    raw_procs = wu_cfg.get("processes", _DEFAULT_WIN_UPDATE_PROCS) if isinstance(wu_cfg, dict) else _DEFAULT_WIN_UPDATE_PROCS
+    if not isinstance(raw_procs, (list, tuple)):
+        raw_procs = _DEFAULT_WIN_UPDATE_PROCS
+    targets = {str(p).strip().lower() for p in raw_procs if str(p).strip()}
+    if not targets:
+        _WIN_UPDATE_CPU_SAMPLES.clear()
+        return False, []
+
+    try:
+        min_delta = float(wu_cfg.get("min_cpu_delta_seconds", 0.05)) if isinstance(wu_cfg, dict) else 0.05
+    except (TypeError, ValueError):
+        min_delta = 0.05
+    min_delta = max(0.0, min_delta)
+
+    iter_fn = process_iter_fn or psutil.process_iter
+    seen_pids = set()
+    active_names = []
+    seen_names = set()
+
+    try:
+        for proc in iter_fn(["pid", "name", "cpu_times"]):
+            info = proc.info if hasattr(proc, "info") else proc
+            name = (info.get("name") or "").strip()
+            name_lower = name.lower()
+            if name_lower not in targets:
+                continue
+            pid = info.get("pid")
+            ct = info.get("cpu_times")
+            if pid is None or ct is None:
+                continue
+            cpu_total = float(getattr(ct, "user", 0.0)) + float(getattr(ct, "system", 0.0))
+            seen_pids.add(pid)
+            prev_cpu = _WIN_UPDATE_CPU_SAMPLES.get(pid)
+            _WIN_UPDATE_CPU_SAMPLES[pid] = cpu_total
+
+            is_active_proc = (prev_cpu is None) or ((cpu_total - prev_cpu) >= min_delta)
+            if is_active_proc and name_lower not in seen_names:
+                seen_names.add(name_lower)
+                active_names.append(name)
+    except Exception:
+        pass
+
+    # 終了したPIDのサンプルを削除
+    for stale_pid in list(_WIN_UPDATE_CPU_SAMPLES.keys()):
+        if stale_pid not in seen_pids:
+            _WIN_UPDATE_CPU_SAMPLES.pop(stale_pid, None)
+
+    return bool(active_names), active_names
+
+
 class NetworkMonitor:
     def __init__(self):
         self.last_io_by_nic = self._get_filtered_io()
@@ -1985,6 +2050,11 @@ def load_config():
             "enabled": False,
             "log_path": r"C:\ProgramData\Parsec\log.txt",
             "stale_timeout_seconds": 60
+        },
+        "windows_update_protection": {
+            "enabled": True,
+            "processes": ["tiworker.exe", "trustedinstaller.exe", "mousocoreworker.exe"],
+            "min_cpu_delta_seconds": 0.05
         },
         "wol_url": "",
         "lightning_protection": {
@@ -2788,6 +2858,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     parsec_enabled_boot = isinstance(parsec_cfg_boot, dict) and parsec_cfg_boot.get("enabled", False)
     parsec_desc = f"有効 (疎通検知で自動点灯＆画面維持 / 切断で通常復帰)" if parsec_enabled_boot else "無効 (初期無効)"
     print(f"  ・Parsec連動点灯      : {parsec_desc}")
+
+    wu_cfg_boot = config.get("windows_update_protection", {})
+    wu_enabled_boot = not (isinstance(wu_cfg_boot, dict) and not wu_cfg_boot.get("enabled", True))
+    wu_desc = "有効 (TiWorker/TrustedInstaller稼働中はスリープ絶対無効)" if wu_enabled_boot else "無効"
+    print(f"  ・WU専用保護          : {wu_desc}")
     
     # 点灯延長対象タイトルの出力
     keep_awake_kw = config.get("keep_awake_window_titles", [])
@@ -3403,6 +3478,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             # WASAPI オーディオセッション（Discord/LINE等の通話・音声ストリーム）のチェック
             is_audio_active = is_audio_session_active()
 
+            # Windows Update 適用・インストールプロセス (TiWorker.exe 等) のチェック
+            is_win_update_active, win_update_procs = check_windows_update_active(config)
+
             # 判定状態(current_status_reason)の動的算出（Telegram/コンソール共通）
             is_gpu_busy_with_python = (gpu_limit > 0 and gpu_util >= gpu_limit and gpu_protect_active)
             high_net_limit = config.get("high_network_limit_kbs", 625.0)
@@ -3533,6 +3611,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
             if is_parsec_active:
                 current_status_reason = "🖥️ Parsec接続中 (画面点灯維持)"
+            elif is_win_update_active:
+                current_status_reason = f"🔄 Windows Update 稼働中 ({', '.join(win_update_procs)})"
             elif is_cpu_heavy:
                 current_status_reason = f"🏗️ CPU高負荷処理中 (CPU: {current_cpu_util:.1f}%)"
             elif is_gpu_busy_with_python:
@@ -3821,8 +3901,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     is_no_sleep = is_no_sleep_time(config.get("no_sleep_start_hour"), config.get("no_sleep_end_hour"))
                     
                     # 【スリープを許可する条件】
-                    # ※高トラフィック(speed >= high_net_limit: Steam等のゲームDL)がある場合は、メール時限満了であっても絶対にスリープさせない！
-                    allow_sleep = (not is_gpu_busy_with_python) and (speed < high_net_limit) and (not is_downloading) and (not is_no_sleep) and (not is_audio_active)
+                    # ※高トラフィック(speed >= high_net_limit: Steam等のゲームDL)や Windows Update 適用中は絶対にスリープさせない！
+                    allow_sleep = (not is_gpu_busy_with_python) and (speed < high_net_limit) and (not is_downloading) and (not is_no_sleep) and (not is_audio_active) and (not is_win_update_active)
                     
                     # ===== 【電源プロファイル制御: 非対称ヒステリシス完全放置消灯 ＆ 自動化タスク省電力固定】 =====
                     p_cfg = config.get("power_plan_control", {})
@@ -4028,12 +4108,15 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                             protect_recheck_first = False
                                             _gpu_p, _gpu_act_p = get_gpu_status(config.get("gpu_protect_processes", []), min_vram_mb=config.get("gpu_protect_min_vram_mb", 500))
                                             _gpu_busy_p = (config.get("gpu_limit_percent", 0) > 0 and _gpu_p >= config.get("gpu_limit_percent", 0) and _gpu_act_p)
+                                            _has_wu_p, _wu_procs_p = check_windows_update_active(config)
                                             if _has_gs_p:
                                                 protect_detail = "ゲームサーバ/リモート接続 (ポート保護)"
                                             elif _has_wsl_p:
                                                 protect_detail = "WSL SSHセッション (リモート接続)"
                                             elif _has_wsl_gpu_p:
                                                 protect_detail = f"WSL GPU稼働 (VRAM {_wsl_gpu_used_p}MB / 使用率 {_wsl_gpu_util_p}%)"
+                                            elif _has_wu_p:
+                                                protect_detail = f"Windows Update稼働 ({', '.join(_wu_procs_p)})"
                                             elif _gpu_busy_p:
                                                 protect_detail = f"AI利用 (Python GPU: {_gpu_p}%)"
                                             elif is_downloading_active(downloads_dir):
@@ -4194,6 +4277,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 print(f"\n{get_timestamp()} [情報] スリープ禁止時間帯のためスリープタイマーをリセットします。")
                             elif is_audio_active:
                                 print(f"\n{get_timestamp()} [情報] 🎙️ 通話/音声ストリーム検知中のためスリープタイマーをリセットします。")
+                            elif is_win_update_active:
+                                print(f"\n{get_timestamp()} [情報] 🔄 Windows Update 稼働中 ({', '.join(win_update_procs)}) のためスリープタイマーをリセットします。")
                             elif is_gpu_busy_with_python:
                                 print(f"\n{get_timestamp()} [情報] 🤖 AI利用中 (Python GPU: {gpu_util}%) を検知したためスリープタイマーをリセットします。")
                             elif is_downloading:
@@ -4206,6 +4291,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             print(f"\r{get_timestamp()} [モニターOFF] スリープ禁止時間帯(モニター消灯のみ維持)... | 通信: {speed:.1f} KB/s  ", end="", flush=True)
                         elif is_audio_active:
                             print(f"\r{get_timestamp()} [モニターOFF] 🎙️ 通話/音声ストリーム検知中 (スリープ保護) | 通信: {speed:.1f} KB/s  ", end="", flush=True)
+                        elif is_win_update_active:
+                            print(f"\r{get_timestamp()} [モニターOFF] 🔄 Windows Update 稼働中 ({', '.join(win_update_procs)}) | スリープ保護  ", end="", flush=True)
                         elif is_gpu_busy_with_python:
                             print(f"\r{get_timestamp()} [モニターOFF] 🤖 AI利用中 (Python GPU: {gpu_util}%) | 通信: {speed:.1f} KB/s  ", end="", flush=True)
                         elif has_tp_conn and not is_timed_port_expired:
