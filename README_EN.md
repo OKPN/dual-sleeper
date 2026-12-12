@@ -29,6 +29,10 @@ No complex installation or account registration required. It runs quietly in the
    * Detects temporary download files (`.crdownload`, `.part`) to delay sleep until downloads complete.
 6. **Lightning & Heavy Rain Protection (Open-Meteo Integration)**
    * Automatically escalates standby to **Hibernation (S4: Power Off)** when lightning, heavy rain, or high CAPE index is detected near your location while away.
+7. **Download Completion Notifications**
+   * Automatically sends Discord / Telegram alerts when high-traffic sessions (>=10 mins) settle down while in screen-off State 2.
+8. **AI Completion Desktop & Mobile Alerts**
+   * Triggers Windows native desktop toast popups (when active) and mobile alerts (when away) as soon as heavy AI tasks (ComfyUI, PyTorch >=30s) complete.
 
 ---
 
@@ -69,28 +73,53 @@ No complex installation or account registration required. It runs quietly in the
 | | `standby_after_monitor_off_seconds` | `300` | sec | Standby delay after screen turns off (5 min). |
 | | `force_monitor_off_idle_seconds` | `900` | sec | Forced screen off timeout for long idle (15 min). |
 | | `force_sleep_on_dialog` | `false` | bool | Force sleep if save confirmation dialog rejects sleep. |
-| | `hibernate_start_hour` / `end_hour` | `0` / `0` | hour | Time window to auto-hibernate (S4) instead of sleep (0=disabled). |
 | | `no_sleep_start_hour` / `end_hour` | `0` / `0` | hour | Time window to completely block sleep and monitor off (0=disabled). |
 | **Network** | `network_limit_kbs` | `30.0` | KB/s | **State 1** fixed network limit for unlisted video stream protection. |
 | | `dynamic_network_margin_kbs` | `30.0` | KB/s | **State 2** margin added above dynamic baseline network speed. |
 | | `high_network_limit_kbs` | `625.0` | KB/s | High-traffic threshold for streaming (5 Mbps equivalent). |
+| | `state2_net_reset_duration_seconds` | `15` | sec | Consecutive seconds instantaneous speed must exceed limit in **State 2** to reset standby (spike filter). |
+| | `state2_mid_net_max_grace_seconds` | `1200` | sec | Max extension cap in **State 2** for mid-speed background traffic below `high_network_limit_kbs` (20 min; 0=unlimited). |
 | **Game Server**| `game_server_protection.enabled` | `false` | bool | Enable active port connection protection (Palworld, Minecraft, etc.). |
 | | `game_server_protection.ports` | `[8211, 2283]` | array/int | Target port list to physically monitor active player connections. |
+| **Timed Task** | `timed_port_protection.enabled` | `false` | bool | Maximum grace period for background tasks (email fetch, etc.). |
+| | `timed_port_protection.ports` | `[993, 995]` | list | Remote destination port list (POP3s: 995, IMAPs: 993, etc.). |
+| | `timed_port_protection.max_duration_seconds` | `600` | sec | Max allowance duration after screen-off (10 mins; forces sleep only when solo, prioritizes normal rules if other traffic exists). |
+| **Parsec Wake** | `parsec_wake_protection.enabled` | `false` | bool | Automatically turn on monitor & keep awake while a Parsec client is connected; return to normal idle monitoring on disconnect. |
+| | `parsec_wake_protection.log_path` | `C:\ProgramData\Parsec\log.txt` | path | Path to Parsec host log file. |
+| | `parsec_wake_protection.stale_timeout_seconds` | `60` | sec | Inactivity timeout for cleaning up abnormal disconnects. |
+| **WU Protect** | `windows_update_protection.enabled` | `true` | bool | Dedicated guard blocking sleep while Windows Update installer processes (`TiWorker.exe`, etc.) are active (enabled by default). |
+| | `windows_update_protection.processes` | `["tiworker.exe", ...]` | list | Target Windows Update executable names to monitor. |
+| | `windows_update_protection.min_cpu_delta_seconds` | `0.05` | sec | Minimum CPU time delta per cycle to consider active. |
+| **WSL Protect** | `wsl_ssh_protection.enabled` | `false` | bool | Block sleep while an external SSH session to the WSL distro is established (disabled by default; only queries running distros, never starts a stopped one). |
+| | `wsl_ssh_protection.distro` / `port` | `"Ubuntu-Server-24.04"` / `2222` | string/int | Target distro name and SSH port. |
+| | `wsl_gpu_protection.enabled` | `false` | bool | Block sleep while WSL GPU usage (VRAM/utilization) is at or above thresholds (disabled by default). |
+| | `wsl_gpu_protection.min_vram_mb` / `min_util_percent` | `4000` / `40` | MB/% | Minimum WSL GPU VRAM usage and utilization to consider active. |
 | **Notifications**| `discord_webhook_url` | `""` | URL | Discord Webhook URL for one-way alerts. |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | string | Telegram Bot Token and Chat ID for remote control and alerts. |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) one-tap wake-up URL. |
+| | `download_completion_notification.enabled` | `false` | bool | Send alert when large downloads complete. |
+| | `download_completion_notification.min_duration_seconds` | `600` | sec | Minimum traffic duration threshold (e.g. 10 min). |
+| | `download_completion_notification.trigger_condition` | `"state2_only"` | string | Trigger condition (`"state2_only"` while idle/screen-off, `"always"`). |
+| | `ai_completion_notification.enabled` | `false` | bool | Send alert when AI generation/inference completes. |
+| | `ai_completion_notification.min_duration_seconds` | `30` | sec | Minimum AI processing duration threshold (30 sec). |
+| | `ai_completion_notification.trigger_condition` | `"always"` | string | Trigger condition (`"always"`, `"state2_only"`). |
+| | `ai_completion_notification.desktop_toast` | `true` | bool | Display Windows native desktop toast notification. |
+| | `ai_completion_notification.debounce_seconds` | `15` | sec | Continuous idle duration required before confirming AI completion (avoids false alerts between steps). |
 | | `sleep_pending_seconds` | `30` | sec | Pre-sleep countdown warning display duration. |
 | | `desktop_notification` | `"weather_only"` | string | Windows native toast notifications (`"off"`, `"weather_only"`, `"all"`). |
 | **Wakeup** | `wakeup_mouse_distance_px` | `100` | px | Pixel distance threshold to ignore mouse micro-vibrations on wake. |
 | | `wakeup_mouse_grace_seconds` | `20` | sec | Grace period to ignore OS internal noise right after waking up. |
 | | `wakeup_active_threshold_seconds` | `5` | sec | Continuous user activity duration needed to mark active post-wake. |
 | **Power Plan** | `power_plan_control.enabled` | `false` | bool | Dynamic Windows Power Scheme switching (Power Saver / High Performance). |
+| | `power_plan_control.default_power_plan` | `""` | string | Explicit restore power plan (e.g. `"Balanced"`, `""` for auto + saver guard). |
 | | `power_plan_control.cpu_heavy_threshold_percent` | `80` | % | CPU load threshold for Windows Update / video encoding protection. |
 | | `power_plan_control.cpu_heavy_duration_seconds` | `5` | sec | Sustained CPU load duration required to trigger CPU protection. |
 | | `power_plan_control.power_saver_on_idle_monitor_off` | `true` | bool | Auto-switch to "Power Saver" plan when screen turns off in State 2. |
 | | `power_plan_control.ultimate_on_game` | `true` | bool | Elevate to "Ultimate Performance" plan during GPU gaming. |
 | | `power_plan_control.high_performance_on_ai` | `true` | bool | Elevate to "High Performance" plan during AI inference/training. |
 | | `power_plan_control.high_performance_on_cpu` | `true` | bool | Elevate to "High Performance" plan during heavy CPU load. |
+| | `power_plan_control.ai_plan_cooldown_seconds` | `180` | sec | Cooldown duration to maintain High Performance post-AI (3 mins, prevents transient voltage drops). |
+| | `power_plan_control.hibernate_after_standby_seconds` | `0` | sec | After this many seconds in standby, the power plan itself (HIBERNATEIDLE) promotes the system to hibernate. Applied at startup to the managed plans (original / Power Saver / High Performance / Ultimate). 0 = unmanaged. |
 | **Lightning** | `lightning_protection.enabled` | `false` | bool | Emergency auto-hibernation during nearby lightning/storm alerts. |
 | | `lightning_protection.location` | `"35.681236, 139.767125"` | lat,lon | Google Maps coordinates for Open-Meteo weather scans (Tokyo Station). |
 | | `lightning_protection.auto_hibernate` | `"state2_only"` | string | Auto-hibernate triggers (`"state2_only"`, `"always"`, `"off"`). |
@@ -119,6 +148,21 @@ No complex installation or account registration required. It runs quietly in the
 **A.** Add executable names to `"gpu_protect_processes"` in `config.json` (e.g. `["python.exe", "sd-webui.exe"]`).
 
 ---
+
+## 🧩 For Developers: Module Layout
+
+The codebase is split by responsibility (launch is unchanged: `run.bat` -> `dual_sleeper.py`).
+
+| File | Role |
+| :--- | :--- |
+| `dual_sleeper.py` | State machine (State 0/1/2, sleep pending) + compatibility facade re-exporting legacy symbols |
+| `ds_state.py` | Shared cross-thread state `AppState` (`app_state`) and common utilities |
+| `ds_power.py` | Power schemes, HIBERNATEIDLE, Win32 input/monitor/sleep control, hotkey |
+| `ds_config.py` | Config load/save (JSONC comment preserving), location/time utilities |
+| `ds_monitors.py` | GPU/port/WSL/Parsec/audio/Windows Update protection checks |
+| `ds_notify.py` | Discord/Telegram/desktop notifications, weather, Telegram worker |
+
+Tests: `python -m unittest tests/test_dual_sleeper.py` (never touches the real `config.json`).
 
 ## Credits & License
 

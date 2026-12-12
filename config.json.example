@@ -3,21 +3,22 @@
   "network_limit_kbs": 30.0,
   "dynamic_network_margin_kbs": 30.0,
   "high_network_limit_kbs": 625.0,
+  "state2_net_reset_duration_seconds": 15,
+  "state2_mid_net_max_grace_seconds": 1200,
   "network_check_duration_seconds": 30,
   "check_interval_seconds": 5,
   "standby_after_monitor_off_seconds": 300,
-  "hibernate_start_hour": 0,
-  "hibernate_end_hour": 0,
   "no_sleep_start_hour": 0,
   "no_sleep_end_hour": 0,
   "force_monitor_off_idle_seconds": 900,
   "force_sleep_on_dialog": false,
-
   "game_server_protection": {
     "enabled": false,
-    "ports": [8211, 2283]
+    "ports": [
+      7860,
+      8211
+    ]
   },
-
   "discord_webhook_url": "",
   "telegram_bot_token": "",
   "telegram_chat_id": "",
@@ -27,9 +28,21 @@
   "wakeup_mouse_grace_seconds": 20,
   "wakeup_active_threshold_seconds": 5,
   "desktop_notification": "weather_only",
-
+  "download_completion_notification": {
+    "enabled": false,
+    "min_duration_seconds": 600,
+    "trigger_condition": "state2_only"
+  },
+  "ai_completion_notification": {
+    "enabled": false,
+    "min_duration_seconds": 30,
+    "trigger_condition": "always",
+    "desktop_toast": true,
+    "debounce_seconds": 15
+  },
   "power_plan_control": {
     "enabled": false,
+    "default_power_plan": "",
     "restore_on_exit": true,
     "power_saver_on_idle_monitor_off": true,
     "ultimate_on_game": true,
@@ -37,9 +50,10 @@
     "high_performance_on_cpu": true,
     "cpu_heavy_threshold_percent": 80,
     "cpu_heavy_duration_seconds": 5,
-    "auto_background_saver_seconds": 60
+    "auto_background_saver_seconds": 60,
+    "ai_plan_cooldown_seconds": 180,
+    "hibernate_after_standby_seconds": 0
   },
-
   "lightning_protection": {
     "enabled": false,
     "location": "35.681236, 139.767125",
@@ -56,25 +70,18 @@
       "standby_seconds": 1200
     }
   },
-
   "gpu_protect_processes": [
     "python.exe",
     "python",
     "llama-server.exe",
     "llama-server",
-    "language_server.exe",
-    "language_server",
     "lmstudio.exe",
     "lm-studio.exe",
-    "lms.exe",
-    "vmmemwsl",
-    "wsl.exe",
-    "wslhost.exe"
+    "lms.exe"
   ],
   "gpu_protect_min_vram_mb": 4000,
   "gpu_limit_percent": 40,
   "game_gpu_threshold_percent": 30,
-
   "keep_awake_window_titles": [
     "youtube:20",
     "twitch",
@@ -82,7 +89,41 @@
     "obs:360",
     "discord:30"
   ],
-
   "server_mode": "off",
-  "server_mode_standby_delay_seconds": 600
-}
+  "server_mode_standby_delay_seconds": 600,
+  "timed_port_protection": {
+    "enabled": false,
+    "ports": [
+      993,
+      995
+    ],
+    "max_duration_seconds": 600
+  },
+  "parsec_wake_protection": {
+    "enabled": false,
+    "log_path": "C:\\ProgramData\\Parsec\\log.txt",
+    "stale_timeout_seconds": 60
+  },
+  "wsl_ssh_protection": {
+    "enabled": false,
+    "distro": "Ubuntu-Server-24.04",
+    "port": 2222,
+    "poll_interval_seconds": 60
+  },
+  "wsl_gpu_protection": {
+    "enabled": false,
+    "distro": "Ubuntu-Server-24.04",
+    "min_vram_mb": 4000,
+    "min_util_percent": 40,
+    "poll_interval_seconds": 60
+  },
+  "windows_update_protection": {
+    "enabled": true,
+    "processes": [
+      "tiworker.exe",
+      "trustedinstaller.exe",
+      "mousocoreworker.exe"
+    ],
+    "min_cpu_delta_seconds": 0.05
+  }
+}

@@ -55,3 +55,49 @@ Dual Sleeper は、Discord への一方向通知（Webhook）および Telegram 
 ### 💡 活用メリット
 * PC がスリープに入る直前の通知（Discord / Telegram）の中に、自動的に **`⚡ PC遠隔起動リンク`** が添付されます。
 * 後から外出先で「PC を起動してファイルを操作したい」「リモートアクセスしたい」と思った際、スマホで通知内のリンクをタップするだけで、自宅 PC を即座に遠隔起動（WoL）できます！
+
+---
+
+## 📥 大容量ダウンロード / 高トラフィック完了のスマホ自動通知
+
+Steam ゲームのアップデート、大容量ファイル、AIモデルチェックポイントのダウンロードなど、**指定時間（初期値: 10分）以上続いていた高トラフィック通信が収束した際、スマホへ完了通知を送信** できます。
+
+```json
+"download_completion_notification": {
+  "enabled": true,
+  "min_duration_seconds": 600,
+  "trigger_condition": "state2_only"
+}
+```
+
+### ⚙️ 設定オプション
+* **`enabled`**: 機能を有効化（`true` / `false`）。
+* **`min_duration_seconds`**: 通知対象とする最小通信継続時間（秒単位。`600` で10分間）。
+* **`trigger_condition`**: 
+  * `"state2_only"` **(推奨・初期値)**: 離席中・画面消灯中 (State 2) にダウンロードが完了した場合のみスマホへ通知。作業中 (State 0/1) の通知をスルーします。
+  * `"always"`: 作業中であってもダウンロード完了時に常時通知します。
+
+---
+
+## 🤖 AI生成・処理完了のデスクトップ ✕ スマホ自動通知
+
+ComfyUI、SD-WebUI、PyTorch、llama-server 等による重い生成タスクが終了した際、**Windows画面右下のポップアップ通知（トースト）およびスマホ（Discord / Telegram）へ完了通知を即座に送信** できます。
+
+```json
+"ai_completion_notification": {
+  "enabled": true,
+  "min_duration_seconds": 30,
+  "trigger_condition": "always",
+  "desktop_toast": true
+}
+```
+
+### ⚙️ 特長と設定オプション
+* **5秒間デバウンス（誤通知防止）**:  
+  ステップの切り替わりやバッチ生成の合間で一瞬だけ GPU 使用率がドロップした際に誤通知しないよう、**5 秒間連続で判定が解除された際** に初めて「完了」と判定します。
+* **`enabled`**: 機能を有効化（`true` / `false`）。
+* **`min_duration_seconds`**: 通知対象とする最小AI処理継続時間（秒単位。`30`秒未満の軽い生成はスルー）。
+* **`trigger_condition`**: 
+  * `"always"` **(推奨・初期値)**: PC前で別作業中であっても、離席中であっても常に完了通知を発行。
+  * `"state2_only"`: 離席消灯中 (State 2) のみ通知。
+* **`desktop_toast`**: Windows標準の画面右下トースト通知（`true` / `false`）。PCの前で別タブ作業をしていても「ピコン♪」とポップアップ音で完了が分かります。
