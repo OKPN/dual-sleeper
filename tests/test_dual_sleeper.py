@@ -120,7 +120,8 @@ class TestSaveConfig(DualSleeperTestCase):
         cfg = self.ds._parse_jsonc_text(self.JSONC)
         cfg["server_mode"] = "always"
         self.ds.save_config(cfg)
-        out = open(self.config_path, encoding="utf-8").read()
+        with open(self.config_path, encoding="utf-8") as f:
+            out = f.read()
         self.assertIn("// user's comment line", out)
         self.assertIn("// trailing comment", out)
         self.assertIn("keep # this", out)
@@ -135,7 +136,8 @@ class TestSaveConfig(DualSleeperTestCase):
         cfg = self.ds._parse_jsonc_text(self.JSONC)
         cfg["brand_new_key"] = 42
         self.ds.save_config(cfg)
-        out = open(self.config_path, encoding="utf-8").read()
+        with open(self.config_path, encoding="utf-8") as f:
+            out = f.read()
         self.assertIn('"brand_new_key": 42', out)
         self.assertEqual(self.ds._parse_jsonc_text(out), cfg)
 
