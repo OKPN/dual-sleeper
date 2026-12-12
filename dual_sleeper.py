@@ -285,6 +285,16 @@ telegram_offset = 0
 # Telegram割り込みスリープ延長用グローバル変数
 is_sleep_pending = False
 telegram_extend_request = False
+telegram_extend_streak = 0
+
+
+def calculate_telegram_extend_seconds(streak_count, base_sec=600, step_sec=300, max_sec=3600):
+    """State 2 連続延長回数に応じたスリープ延長秒数を返す (10分, 15分, 20分... 最大60分)。"""
+    n = max(1, int(streak_count))
+    sec = int(base_sec) + (n - 1) * int(step_sec)
+    if max_sec > 0:
+        sec = min(sec, int(max_sec))
+    return sec
 
 # 落雷保護警戒グローバル変数
 lightning_alert_active = False
@@ -747,9 +757,10 @@ def answer_telegram_callback_query(bot_token, callback_query_id, text=""):
         pass
 
 
-def build_sleep_pending_reply_markup(wol_link_url=""):
+def build_sleep_pending_reply_markup(wol_link_url="", extend_minutes=10):
     """スリープ予告通知用のTelegramインラインキーボードを生成します。"""
-    buttons = [[{"text": "⏳ スリープを10分延長する", "callback_data": "extend_sleep"}]]
+    ext_m = max(1, int(extend_minutes))
+    buttons = [[{"text": f"⏳ スリープを{ext_m}分延長する", "callback_data": "extend_sleep"}]]
     url = str(wol_link_url or "").strip()
     if url.startswith(("http://", "https://")):
         buttons.append([{"text": "🔗 PCを遠隔起動 (WoL)", "url": url}])
@@ -2406,7 +2417,7 @@ def hotkey_worker():
 
 def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
     """Telegramインラインボタン押下時のコールバックイベントを処理します。"""
-    global telegram_extend_request
+    global telegram_extend_request, telegram_extend_streak
     if not isinstance(cb, dict):
         return
     cb_msg = cb.get("message") or {}
@@ -2419,10 +2430,14 @@ def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
     if cb_data == "extend_sleep":
         if is_sleep_pending:
             with state_lock:
+                if not telegram_extend_request:
+                    telegram_extend_streak += 1
                 telegram_extend_request = True
-            answer_telegram_callback_query(bot_token, cb_id, "⏳ スリープ移行を10分間延長しました！")
-            reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に10分間延長しました。(モニター消灯状態維持)"
-            print(f"\n{get_timestamp()} [リモート設定] Telegramの延長ボタンが押されたため、スリープ移行を10分間延長します。")
+                cur_streak = telegram_extend_streak
+            ext_min = calculate_telegram_extend_seconds(cur_streak) // 60
+            answer_telegram_callback_query(bot_token, cb_id, f"⏳ スリープ移行を{ext_min}分間延長しました！(連続{cur_streak}回目)")
+            reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に **{ext_min}分間** 延長しました。(連続{cur_streak}回目 / モニター消灯状態維持)"
+            print(f"\n{get_timestamp()} [リモート設定] Telegramの延長ボタンが押されたため、スリープ移行を{ext_min}分間延長します（連続{cur_streak}回目）。")
             send_telegram_notification(bot_token, chat_id, reply_text)
         else:
             answer_telegram_callback_query(bot_token, cb_id, "ℹ️ すでに延長済み、または予告期間が終了しています。")
@@ -2431,7 +2446,7 @@ def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
 def telegram_worker(bot_token, chat_id, pc_name):
     """Telegramのロングポーリング受信を専門に行う非同期ワーカースレッドです。"""
     global force_power_mode, telegram_offset
-    global telegram_extend_request
+    global telegram_extend_request, telegram_extend_streak
     
     if not bot_token or not chat_id:
         return
@@ -2493,12 +2508,16 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     if not text:
                         continue
                         
-                    # ===== スリープ警告中（カウントダウン30秒中）の割り込み処理 =====
+                    # ===== スリープ警告中の割り込み処理 =====
                     if is_sleep_pending:
                         with state_lock:
+                            if not telegram_extend_request:
+                                telegram_extend_streak += 1
                             telegram_extend_request = True
-                        reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に10分間延長しました。(モニター消灯状態維持)"
-                        print(f"\n{get_timestamp()} [リモート設定] Telegramから割り込み入力を受信したため、スリープ移行を10分間延長します。")
+                            cur_streak = telegram_extend_streak
+                        ext_min = calculate_telegram_extend_seconds(cur_streak) // 60
+                        reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に **{ext_min}分間** 延長しました。(連続{cur_streak}回目 / モニター消灯状態維持)"
+                        print(f"\n{get_timestamp()} [リモート設定] Telegramから割り込み入力を受信したため、スリープ移行を{ext_min}分間延長します（連続{cur_streak}回目）。")
                         send_telegram_notification(bot_token, chat_id, reply_text)
                         continue
 
@@ -2771,7 +2790,7 @@ def main():
     global force_power_mode, standby_limit
     global original_power_plan_guid, original_power_plan_name, is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
     global current_state_num, current_idle_sec, current_net_speed, current_net_median_speed, current_net_max_speed, current_net_baseline_speed, current_net_dynamic_limit, current_low_net_sec, current_gpu_util, current_media_force_until, current_status_reason
-    global is_sleep_pending, telegram_extend_request, hotkey_state2_triggered, last_hotkey_time
+    global is_sleep_pending, telegram_extend_request, telegram_extend_streak, hotkey_state2_triggered, last_hotkey_time
 
     # 簡易編集モードを無効化
     disable_quick_edit()
@@ -3130,6 +3149,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             net_monitor.get_speed()
                             extended_standby_limit = 0
                             force_power_mode = None
+                            with state_lock:
+                                telegram_extend_streak = 0
                         else:
                             # 点灯中 (State 0 または 1) の場合は、即座にモニターを消灯して State 2 へ遷移
                             print(f"\n{get_timestamp()} [ホットキー] HyperKey 検知: 即座にモニターを消灯し「消灯状態 (State 2)」へ遷移します。")
@@ -3320,6 +3341,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     has_sent_10min_warning = False
                     extended_standby_limit = 0
                     force_power_mode = None
+                    with state_lock:
+                        telegram_extend_streak = 0
                     media_force_on_until = 0
                     current_media_force_until = 0.0
                     timed_port_first_active_time = None
@@ -3799,6 +3822,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             # ユーザーが明示的に操作したため、一時予約は解除する
                             force_power_mode = None
                             extended_standby_limit = 0 # 復帰時は一時延長を解除
+                            with state_lock:
+                                telegram_extend_streak = 0
                             continue
                         else:
                             print(f"\n{get_timestamp()} [状態遷移] 復帰猶予中に操作ノイズ以外は検知されなかったため、モニターを消灯して消灯状態（State 2）へ移行します。")
@@ -3818,6 +3843,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         low_net_start_time = None
                         print(f"\n{get_timestamp()} [状態遷移] 操作を検知したため、通常監視に戻ります。")
                         extended_standby_limit = 0 # 復帰時は一時延長を解除
+                        with state_lock:
+                            telegram_extend_streak = 0
                         continue
                 
                 # ファイルダウンロード中であるかチェック
@@ -3881,6 +3908,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     has_sent_10min_warning = False
                     force_power_mode = None # 操作復帰時は手動予約をクリアする
                     extended_standby_limit = 0 # 復帰時は一時延長を解除
+                    with state_lock:
+                        telegram_extend_streak = 0
                     timed_port_first_active_time = None
                     timed_port_notified_expired = False
                     state2_mid_net_first_reset_time = None
@@ -4180,13 +4209,15 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
                                 weather_clear_msg = cape_12h_part
 
+                                with state_lock:
+                                    _next_ext_min = calculate_telegram_extend_seconds(telegram_extend_streak + 1) // 60
                                 send_notifications(
                                     config,
                                     f"🔔 **[{pc_name}] まもなく {mode_name} に移行します。**\n"
                                     f"({mode_desc})\n\n"
                                     f"{status_details_msg}{weather_clear_msg}\n\n"
-                                    f"{pending_sec}秒以内に下の「延長」ボタンをタップ（または何か文字・数字を送信）すると、移行を一時的に10分間延長（モニター消灯状態維持）します。{wol_msg_part}",
-                                    telegram_reply_markup=build_sleep_pending_reply_markup(wol_link_url)
+                                    f"{pending_sec}秒以内に下の「延長」ボタンをタップ（または何か文字・数字を送信）すると、移行を一時的に{_next_ext_min}分間延長（モニター消灯状態維持）します。{wol_msg_part}",
+                                    telegram_reply_markup=build_sleep_pending_reply_markup(wol_link_url, extend_minutes=_next_ext_min)
                                 )
                                 
                                 # 猶予期間中の割り込み（操作検知）の監視
@@ -4269,16 +4300,18 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 
                                 if canceled:
                                     if cancel_reason == "telegram":
-                                        # Telegramによる延長：画面は暗いまま、待機時間だけを10分(600秒)延長する！
-                                        print(f"\n{get_timestamp()} [延長] Telegramからの割り込みを受信したため、スリープを10分間延長します。モニター消灯状態は維持されます。")
+                                        # Telegramによる延長：画面は暗いまま、連続延長回数に応じて 10分→15分→20分... と段階延長する！
+                                        with state_lock:
+                                            _cur_streak = max(1, telegram_extend_streak)
+                                            telegram_extend_request = False
+                                        extended_standby_limit = calculate_telegram_extend_seconds(_cur_streak)
+                                        _ext_min = extended_standby_limit // 60
+                                        print(f"\n{get_timestamp()} [延長] Telegramからの割り込みを受信したため、スリープを{_ext_min}分間延長します（連続{_cur_streak}回目）。モニター消灯状態は維持されます。")
                                         state = 2 # 消灯を維持
                                         low_net_standby_start_time = time.monotonic() # タイマーのリセット
-                                        extended_standby_limit = 600 # 延長時間（10分）を次のスリープ判定に強制適用
                                         is_retrying = False
                                         retry_start_time = None
                                         has_sent_10min_warning = False
-                                        # 割り込み要求フラグのクリア
-                                        telegram_extend_request = False
                                         continue
                                     elif cancel_reason == "protection":
                                         # 保護条件によるキャンセル：消灯を維持し、待機タイマーだけリセット (次周回で通常判定に合流)
@@ -4301,6 +4334,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         has_sent_10min_warning = False
                                         force_power_mode = None
                                         extended_standby_limit = 0
+                                        with state_lock:
+                                            telegram_extend_streak = 0
                                         continue
                                     else:
                                         # 物理デバイス操作によるキャンセル：通常画面に復帰
@@ -4318,6 +4353,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         has_sent_10min_warning = False
                                         force_power_mode = None # 一時予約を解除
                                         extended_standby_limit = 0
+                                        with state_lock:
+                                            telegram_extend_streak = 0
                                         continue
                             
                             print(f"{get_timestamp()} [実行] システムを {mode_name} にします。")
@@ -4359,6 +4396,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 low_net_standby_start_time = time.monotonic() - (standby_limit - 30)
                             else:
                                 # 15秒以上経って戻ってきた ➔ 本物のスリープ成功＆正常復帰！
+                                # スリープ/休止が実行されたため、連続延長カウントも必ずリセットする
+                                with state_lock:
+                                    telegram_extend_streak = 0
                                 # ※復帰直後は「通信監視状態（State 1）」から開始し、指定秒数監視後に分岐させる
                                 print(f"\n{get_timestamp()} [情報] スリープから復帰しました。通信監視状態（State 1）から再開します。")
                                 turn_on_monitor() # プログラムの意思で点灯させるため維持

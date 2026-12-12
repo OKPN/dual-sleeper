@@ -717,6 +717,32 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.assertFalse(self.ds.telegram_extend_request)
         self.assertEqual(answered[0][0], "cb2")
 
+    def test_escalating_extend_seconds_and_dedup_within_same_pending(self):
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(1), 600)
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(2), 900)
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(3), 1200)
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(20), 3600)
+
+        markup_15 = self.ds.build_sleep_pending_reply_markup("", extend_minutes=15)
+        self.assertIn("15分", markup_15["inline_keyboard"][0][0]["text"])
+
+        self.ds.is_sleep_pending = True
+        self.ds.telegram_extend_request = False
+        self.ds.telegram_extend_streak = 0
+        self.ds.send_telegram_notification = lambda *a, **kw: None
+        self.ds.answer_telegram_callback_query = lambda *a, **kw: None
+
+        cb = {"id": "cb1", "data": "extend_sleep", "message": {"chat": {"id": 12345}}}
+        # 同じ予告中に2回押されても streak は 1 のまま
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
+        self.assertEqual(self.ds.telegram_extend_streak, 1)
+
+        # 次の予告(State 2継続)で押されると streak=2 (15分) になる
+        self.ds.telegram_extend_request = False
+        self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
+        self.assertEqual(self.ds.telegram_extend_streak, 2)
+
 
 class TestWindowsUpdateProtection(DualSleeperTestCase):
     def _fake_iter(self, entries):
