@@ -90,6 +90,10 @@ No complex installation or account registration required. It runs quietly in the
 | **WU Protect** | `windows_update_protection.enabled` | `true` | bool | Dedicated guard blocking sleep while Windows Update installer processes (`TiWorker.exe`, etc.) are active (enabled by default). |
 | | `windows_update_protection.processes` | `["tiworker.exe", ...]` | list | Target Windows Update executable names to monitor. |
 | | `windows_update_protection.min_cpu_delta_seconds` | `0.05` | sec | Minimum CPU time delta per cycle to consider active. |
+| **WSL Protect** | `wsl_ssh_protection.enabled` | `false` | bool | Block sleep while an external SSH session to the WSL distro is established (disabled by default; only queries running distros, never starts a stopped one). |
+| | `wsl_ssh_protection.distro` / `port` | `"Ubuntu-Server-24.04"` / `2222` | string/int | Target distro name and SSH port. |
+| | `wsl_gpu_protection.enabled` | `false` | bool | Block sleep while WSL GPU usage (VRAM/utilization) is at or above thresholds (disabled by default). |
+| | `wsl_gpu_protection.min_vram_mb` / `min_util_percent` | `4000` / `40` | MB/% | Minimum WSL GPU VRAM usage and utilization to consider active. |
 | **Notifications**| `discord_webhook_url` | `""` | URL | Discord Webhook URL for one-way alerts. |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | string | Telegram Bot Token and Chat ID for remote control and alerts. |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) one-tap wake-up URL. |
@@ -144,6 +148,21 @@ No complex installation or account registration required. It runs quietly in the
 **A.** Add executable names to `"gpu_protect_processes"` in `config.json` (e.g. `["python.exe", "sd-webui.exe"]`).
 
 ---
+
+## 🧩 For Developers: Module Layout
+
+The codebase is split by responsibility (launch is unchanged: `run.bat` -> `dual_sleeper.py`).
+
+| File | Role |
+| :--- | :--- |
+| `dual_sleeper.py` | State machine (State 0/1/2, sleep pending) + compatibility facade re-exporting legacy symbols |
+| `ds_state.py` | Shared cross-thread state `AppState` (`app_state`) and common utilities |
+| `ds_power.py` | Power schemes, HIBERNATEIDLE, Win32 input/monitor/sleep control, hotkey |
+| `ds_config.py` | Config load/save (JSONC comment preserving), location/time utilities |
+| `ds_monitors.py` | GPU/port/WSL/Parsec/audio/Windows Update protection checks |
+| `ds_notify.py` | Discord/Telegram/desktop notifications, weather, Telegram worker |
+
+Tests: `python -m unittest tests/test_dual_sleeper.py` (never touches the real `config.json`).
 
 ## Credits & License
 

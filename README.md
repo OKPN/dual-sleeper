@@ -96,6 +96,10 @@
 | **WU保護** | `windows_update_protection.enabled` | `true` | bool | Windows Update インストール系プロセス（`TiWorker.exe` 等）の稼働中にスリープを絶対阻止する専用ガード（初期有効）。 |
 | | `windows_update_protection.processes` | `["tiworker.exe", ...]` | 配列 | 監視対象の Windows Update 実行プロセス名リスト。 |
 | | `windows_update_protection.min_cpu_delta_seconds` | `0.05` | 秒 | アクティブ稼働とみなす最小CPU時間増加量。 |
+| **WSL保護** | `wsl_ssh_protection.enabled` | `false` | bool | WSL ディストロへの外部 SSH セッション確立中にスリープを阻止する（初期無効、起動中ディストロにのみ問い合わせるため停止中ディストロは起動しない）。 |
+| | `wsl_ssh_protection.distro` / `port` | `"Ubuntu-Server-24.04"` / `2222` | 文字列/数値 | 監視対象ディストロ名と SSH ポート。 |
+| | `wsl_gpu_protection.enabled` | `false` | bool | WSL 内 GPU 使用量（VRAM/使用率）が閾値以上の間スリープを阻止する（初期無効）。 |
+| | `wsl_gpu_protection.min_vram_mb` / `min_util_percent` | `4000` / `40` | MB/% | WSL GPU 稼働とみなす最小 VRAM 使用量と使用率。 |
 | **通知・遠隔** | `discord_webhook_url` | `""` | URL | Discord Webhook URL。 |
 | | `telegram_bot_token` / `chat_id` | `""` / `""` | 文字列 | Telegram Bot 連携トークン ＆ チャットID。 |
 | | `wol_url` | `""` | URL | Web WoL (CloudWaker) による PC 遠隔起動 URL。 |
@@ -166,6 +170,21 @@ Telegram Bot から以下のコマンドを送信して、スマホから遠隔�
 例: `"gpu_protect_processes": ["python.exe", "sd-webui.exe", "lmstudio.exe"]`
 
 ---
+
+## 🧩 開発者向け: モジュール構成
+
+本体は責務ごとに分割されています（起動は従来どおり `run.bat` → `dual_sleeper.py`）。
+
+| ファイル | 役割 |
+| :--- | :--- |
+| `dual_sleeper.py` | 状態マシン本体（State 0/1/2・スリープ予告）＋互換ファサード（旧シンボルの再エクスポート） |
+| `ds_state.py` | スレッド間共有状態 `AppState`（`app_state`）と共通ユーティリティ |
+| `ds_power.py` | 電源プラン・HIBERNATEIDLE・Win32 入力/画面/スリープ制御・ホットキー |
+| `ds_config.py` | 設定の読み書き（JSONC コメント保持）・位置/時間ユーティリティ |
+| `ds_monitors.py` | GPU/ポート/WSL/Parsec/音声/Windows Update 等の保護判定 |
+| `ds_notify.py` | Discord/Telegram/デスクトップ通知・気象予報・Telegram ワーカー |
+
+テストは `python -m unittest tests/test_dual_sleeper.py`（実物の `config.json` には触れません）。
 
 ## バージョン履歴 (Changelog)
 

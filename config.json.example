@@ -35,7 +35,7 @@
   },
   "ai_completion_notification": {
     "enabled": false,
-    "min_duration_seconds": 60,
+    "min_duration_seconds": 30,
     "trigger_condition": "always",
     "desktop_toast": true,
     "debounce_seconds": 15
@@ -103,6 +103,19 @@
     "enabled": false,
     "log_path": "C:\\ProgramData\\Parsec\\log.txt",
     "stale_timeout_seconds": 60
+  },
+  "wsl_ssh_protection": {
+    "enabled": false,
+    "distro": "Ubuntu-Server-24.04",
+    "port": 2222,
+    "poll_interval_seconds": 60
+  },
+  "wsl_gpu_protection": {
+    "enabled": false,
+    "distro": "Ubuntu-Server-24.04",
+    "min_vram_mb": 4000,
+    "min_util_percent": 40,
+    "poll_interval_seconds": 60
   },
   "windows_update_protection": {
     "enabled": true,
