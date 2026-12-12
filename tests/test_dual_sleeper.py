@@ -163,7 +163,7 @@ Conn = namedtuple("Conn", ["laddr", "raddr", "status"])
 class TestPortChecks(DualSleeperTestCase):
     def setUp(self):
         super().setUp()
-        self.ds.get_local_ip_set = lambda: {"127.0.0.1", "100.119.77.64", "192.168.1.10"}
+        self.ds.ds_monitors.get_local_ip_set = lambda: {"127.0.0.1", "100.119.77.64", "192.168.1.10"}
         self.netstat_calls = []
         orig_check_output = self.ds.subprocess.check_output
         self.addCleanup(setattr, self.ds.subprocess, "check_output", orig_check_output)
@@ -389,14 +389,14 @@ class TestCheckWslSshActive(DualSleeperTestCase):
         return fake
 
     def test_disabled_never_queries(self):
-        self.ds._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
+        self.ds.ds_monitors._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
         self.assertEqual(self.ds.check_wsl_ssh_active({"enabled": False}), (False, 0))
         self.assertEqual(self.ds.check_wsl_ssh_active({}), (False, 0))
         self.assertEqual(self.ds.check_wsl_ssh_active(None), (False, 0))
         self.assertEqual(self.queries["n"], 0)
 
     def test_active_and_cache_and_force(self):
-        self.ds._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
+        self.ds.ds_monitors._query_wsl_ss_output = self._fake(TestParseSsEstablished.REAL)
         self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (True, 2))
         self.assertEqual(self.queries["n"], 1)
         self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (True, 2))
@@ -405,11 +405,11 @@ class TestCheckWslSshActive(DualSleeperTestCase):
         self.assertEqual(self.queries["n"], 2)  # force は再問い合わせ
 
     def test_distro_not_running_returns_inactive(self):
-        self.ds._query_wsl_ss_output = self._fake(None)
+        self.ds.ds_monitors._query_wsl_ss_output = self._fake(None)
         self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (False, 0))
 
     def test_no_sessions_returns_inactive(self):
-        self.ds._query_wsl_ss_output = self._fake("Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n")
+        self.ds.ds_monitors._query_wsl_ss_output = self._fake("Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n")
         self.assertEqual(self.ds.check_wsl_ssh_active(self.CFG), (False, 0))
 
 
@@ -443,14 +443,14 @@ class TestCheckWslGpuActive(DualSleeperTestCase):
         return fake
 
     def test_disabled_never_queries(self):
-        self.ds._query_wsl_gpu_output = self._fake("10314, 99\n")
+        self.ds.ds_monitors._query_wsl_gpu_output = self._fake("10314, 99\n")
         self.assertEqual(self.ds.check_wsl_gpu_active({"enabled": False}), (False, 0, 0))
         self.assertEqual(self.ds.check_wsl_gpu_active({}), (False, 0, 0))
         self.assertEqual(self.ds.check_wsl_gpu_active(None), (False, 0, 0))
         self.assertEqual(self.queries["n"], 0)
 
     def test_active_and_cache_and_force(self):
-        self.ds._query_wsl_gpu_output = self._fake("10314, 99\n")
+        self.ds.ds_monitors._query_wsl_gpu_output = self._fake("10314, 99\n")
         self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (True, 10314, 99))
         self.assertEqual(self.queries["n"], 1)
         self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (True, 10314, 99))
@@ -460,15 +460,15 @@ class TestCheckWslGpuActive(DualSleeperTestCase):
 
     def test_vram_without_util_is_inactive(self):
         # モデルを載せたままアイドルの常駐プロセス: VRAM は大きいが計算していないので保護しない
-        self.ds._query_wsl_gpu_output = self._fake("10314, 0\n")
+        self.ds.ds_monitors._query_wsl_gpu_output = self._fake("10314, 0\n")
         self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 10314, 0))
 
     def test_util_without_vram_is_inactive(self):
-        self.ds._query_wsl_gpu_output = self._fake("512, 99\n")
+        self.ds.ds_monitors._query_wsl_gpu_output = self._fake("512, 99\n")
         self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 512, 99))
 
     def test_distro_not_running_returns_inactive(self):
-        self.ds._query_wsl_gpu_output = self._fake(None)
+        self.ds.ds_monitors._query_wsl_gpu_output = self._fake(None)
         self.assertEqual(self.ds.check_wsl_gpu_active(self.CFG), (False, 0, 0))
 
 
