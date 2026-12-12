@@ -523,11 +523,12 @@ class TestEnsureHibernateIdle(DualSleeperTestCase):
         self.get_calls = {"n": 0}
         self.fail_set_for = set()
         schemes = {"省電力": self.SAVER, "高パフォーマンス": self.HIGH, "究極": self.ULTIMATE}
+        # ensure/collect の内部呼び出しは ds_power 名前空間で解決されるためそちらを差し替える
         for name in ("get_power_scheme_by_keyword", "get_hibernate_idle_seconds", "set_hibernate_idle_seconds"):
-            self.addCleanup(setattr, ds, name, getattr(ds, name))
+            self.addCleanup(setattr, ds.ds_power, name, getattr(ds.ds_power, name))
         for name in ("original_power_plan_guid", "original_power_plan_name"):
             self.addCleanup(setattr, ds.state, name, getattr(ds.state, name))
-        ds.get_power_scheme_by_keyword = lambda keyword="": schemes.get(keyword)
+        ds.ds_power.get_power_scheme_by_keyword = lambda keyword="": schemes.get(keyword)
         ds.state.original_power_plan_guid = self.BALANCED
         ds.state.original_power_plan_name = "バランス"
 
@@ -542,8 +543,8 @@ class TestEnsureHibernateIdle(DualSleeperTestCase):
             self.values[guid] = seconds
             return True
 
-        ds.get_hibernate_idle_seconds = fake_get
-        ds.set_hibernate_idle_seconds = fake_set
+        ds.ds_power.get_hibernate_idle_seconds = fake_get
+        ds.ds_power.set_hibernate_idle_seconds = fake_set
 
     def test_disabled_or_zero_never_touches(self):
         self.assertEqual(self.ds.ensure_hibernate_idle({"power_plan_control": {"enabled": False, "hibernate_after_standby_seconds": 3600}}), [])
