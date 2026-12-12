@@ -6,11 +6,12 @@
     または
     python tests/test_dual_sleeper.py
 
-dual_sleeper.py を一時ディレクトリへコピーしてから読み込むため、
+dual_sleeper.py と ds_*.py を一時ディレクトリへコピーしてから読み込むため、
 実物の config.json には一切触れない。Windows 以外でも実行できるよう、
 Windows 専用モジュールはスタブで補う (WASAPI の実機確認テストは Windows のみ)。
 """
 import ctypes
+import glob
 import importlib.util
 import json
 import os
@@ -40,10 +41,23 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def load_fresh_module(workdir):
-    """dual_sleeper.py を workdir へコピーし、独立したモジュールとして読み込む。"""
-    shutil.copy(os.path.join(REPO_ROOT, "dual_sleeper.py"), os.path.join(workdir, "dual_sleeper.py"))
+    """dual_sleeper.py と ds_*.py を workdir へコピーし、独立したモジュールとして読み込む。
+
+    分割モジュール (ds_*.py) も一緒にコピーし、前回読み込んだ ds_* を
+    sys.modules から除去してから読み直すことで、テスト間の状態共有と
+    リポジトリ直下の実物モジュール参照 (config.json 隔離の破壊) を防ぐ。
+    """
+    for src in [os.path.join(REPO_ROOT, "dual_sleeper.py")] + sorted(glob.glob(os.path.join(REPO_ROOT, "ds_*.py"))):
+        shutil.copy(src, os.path.join(workdir, os.path.basename(src)))
+    for name in [n for n in sys.modules if n == "dual_sleeper_under_test" or n.startswith("ds_")]:
+        del sys.modules[name]
+    # 前回テストの一時ディレクトリが sys.path に残っていると古い ds_* を掴むため除去する
+    sys.path[:] = [p for p in sys.path if "ds_test_" not in os.path.basename(p.rstrip("/\\"))]
+    if workdir not in sys.path:
+        sys.path.insert(0, workdir)
     spec = importlib.util.spec_from_file_location("dual_sleeper_under_test", os.path.join(workdir, "dual_sleeper.py"))
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["dual_sleeper_under_test"] = mod
     spec.loader.exec_module(mod)
     return mod
 
