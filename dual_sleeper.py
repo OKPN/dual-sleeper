@@ -33,6 +33,17 @@ is_ultimate_plan_applied = False
 is_ai_plan_applied = False
 is_cpu_plan_applied = False
 
+# 同じ警告を繰り返し出さないための抑制付き警告ログ (ポーリング系の失敗用)
+_LAST_WARN_LOG = {}
+
+def _warn_throttled(key, message, interval=600.0):
+    """key ごとに interval 秒に1回だけ警告を出す。失敗が続いてもログを洪水にしない。"""
+    now = time.time()
+    if now - _LAST_WARN_LOG.get(key, 0.0) < interval:
+        return
+    _LAST_WARN_LOG[key] = now
+    print(f"\n{get_timestamp()} [警告] {message}")
+
 def get_active_power_scheme():
     """現在アクティブな電源プランの (GUID, 名前) を取得します。"""
     if os.name != 'nt':
@@ -46,8 +57,8 @@ def get_active_power_scheme():
         match = re.search(r"GUID:\s+([a-fA-F0-9\-]+)\s+\((.+)\)", out)
         if match:
             return match.group(1).lower(), match.group(2)
-    except Exception:
-        pass
+    except Exception as e:
+        _warn_throttled("get_active_power_scheme", f"アクティブな電源プランの取得に失敗しました: {e}")
     return None, None
 
 def get_power_scheme_by_keyword(keyword="省電力"):
@@ -91,8 +102,8 @@ def get_power_scheme_by_keyword(keyword="省電力"):
             return default_high_guid
         elif keyword in ("省電力", "saver"):
             return default_saver_guid
-    except Exception:
-        pass
+    except Exception as e:
+        _warn_throttled("get_power_scheme_by_keyword", f"電源プラン検索 (keyword={keyword}) に失敗しました: {e}")
     return None
 
 def set_power_scheme(guid):
@@ -103,7 +114,8 @@ def set_power_scheme(guid):
         flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         subprocess.run(["powercfg", "/setactive", guid], creationflags=flags, check=True)
         return True
-    except Exception:
+    except Exception as e:
+        _warn_throttled("set_power_scheme", f"電源プランの切り替えに失敗しました (GUID={guid}): {e}", interval=300.0)
         return False
 
 def restore_original_power_scheme():
@@ -153,7 +165,8 @@ def get_hibernate_idle_seconds(guid):
         except Exception:
             out = res.stdout.decode("utf-8", errors="replace")
         return _parse_hibernate_idle_ac(out)
-    except Exception:
+    except Exception as e:
+        _warn_throttled("get_hibernate_idle_seconds", f"HIBERNATEIDLE の取得に失敗しました (GUID={guid}): {e}")
         return None
 
 def set_hibernate_idle_seconds(guid, seconds):
@@ -164,7 +177,8 @@ def set_hibernate_idle_seconds(guid, seconds):
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         subprocess.run(["powercfg", "/setacvalueindex", guid, _SUB_SLEEP_GUID, _HIBERNATEIDLE_GUID, str(int(seconds))], creationflags=flags, check=True)
         return True
-    except Exception:
+    except Exception as e:
+        _warn_throttled("set_hibernate_idle_seconds", f"HIBERNATEIDLE の設定に失敗しました (GUID={guid}, {seconds}秒): {e}", interval=300.0)
         return False
 
 def collect_hibernate_idle_targets():
@@ -414,7 +428,8 @@ def is_audio_session_active():
             if is_active:
                 break
         return is_active
-    except Exception:
+    except Exception as e:
+        _warn_throttled("is_audio_session_active", f"音声セッション判定に失敗しました (保護は無効として扱います): {e}")
         return False
     finally:
         _com_release(enumerator)
@@ -753,8 +768,8 @@ def answer_telegram_callback_query(bot_token, callback_query_id, text=""):
     try:
         with urllib.request.urlopen(req, timeout=10):
             pass
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"\n{get_timestamp()} [警告] Telegramコールバック応答の送信に失敗しました: {e}")
 
 
 def build_sleep_pending_reply_markup(wol_link_url="", extend_minutes=10):
@@ -942,6 +957,8 @@ def get_address_from_coords(lat, lon):
         except Exception:
             pass
             
+    if not address_str:
+        _warn_throttled("get_address_from_coords", "住所の取得に失敗しました (BigDataCloud / Nominatim とも応答なし)")
     # 取得できた場合のみキャッシュする (失敗時は次回チェックで再試行する)
     if address_str and cache_key is not None:
         _ADDRESS_CACHE[cache_key] = address_str
@@ -1453,8 +1470,8 @@ def check_game_server_port(ports_input, conns=None):
                                     active_count += 1
             if active_count > 0:
                 return True, active_count, ports_str
-        except Exception:
-            pass
+        except Exception as e:
+            _warn_throttled("port_check_netstat", f"ポート接続判定に失敗しました (psutil / netstat とも失敗、保護は無効として扱います): {e}")
 
     return False, 0, ports_str
 
@@ -1517,8 +1534,8 @@ def check_remote_ports_active(ports_input, conns=None):
                                 active_count += 1
             if active_count > 0:
                 return True, active_count, ports_str
-        except Exception:
-            pass
+        except Exception as e:
+            _warn_throttled("port_check_netstat", f"ポート接続判定に失敗しました (psutil / netstat とも失敗、保護は無効として扱います): {e}")
 
     return False, 0, ports_str
 
@@ -1575,7 +1592,8 @@ def _query_wsl_ss_output(distro):
         result = subprocess.run(["wsl.exe", "-d", distro, "--", "ss", "-tn", "state", "established"],
                                 capture_output=True, timeout=10, creationflags=flags)
         return (result.stdout or b"").decode(errors="ignore")
-    except Exception:
+    except Exception as e:
+        _warn_throttled("query_wsl_ss", f"WSL SSH セッション判定に失敗しました (保護は無効として扱います): {e}")
         return None
 
 def check_wsl_ssh_active(wsl_cfg, force=False):
@@ -1654,7 +1672,8 @@ def _query_wsl_gpu_output(distro):
                                     capture_output=True, timeout=10, creationflags=flags)
             text = (result.stdout or b"").decode(errors="ignore")
         return text
-    except Exception:
+    except Exception as e:
+        _warn_throttled("query_wsl_gpu", f"WSL GPU 使用量の判定に失敗しました (保護は無効として扱います): {e}")
         return None
 
 
@@ -2466,8 +2485,8 @@ def telegram_worker(bot_token, chat_id, pc_name):
             res_data = json.loads(response.read().decode("utf-8"))
             if res_data.get("ok") and res_data.get("result"):
                 telegram_offset = res_data["result"][-1]["update_id"] + 1
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"{get_timestamp()} [警告] Telegram の初期 offset 取得に失敗しました (古い更新を処理する可能性があります): {e}")
 
     while True:
         try:
@@ -2782,8 +2801,9 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     if reply_text:
                         send_telegram_notification(bot_token, chat_id, reply_text)
                         
-        except Exception:
-            # ネット切断等の一時的な例外は、ログを汚さないためスルーして5秒後に再試行
+        except Exception as e:
+            # ネット切断等の一時的な例外は5秒後に再試行。警告は抑制付きで最大10分に1回だけ出す
+            _warn_throttled("telegram_worker", f"Telegram 受信ループでエラーが発生しました (再試行を継続します): {e}")
             time.sleep(5)
 
 def main():
