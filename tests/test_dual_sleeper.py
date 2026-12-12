@@ -234,12 +234,12 @@ class TestTelegramOffset(DualSleeperTestCase):
         orig = self.ds.urllib.request.urlopen
         self.addCleanup(setattr, self.ds.urllib.request, "urlopen", orig)
         self.ds.urllib.request.urlopen = fake_urlopen
-        self.ds.telegram_offset = 0
+        self.ds.state.telegram_offset = 0
         t = threading.Thread(target=self.ds.telegram_worker, args=("dummy", "12345", "TESTPC"), daemon=True)
         t.start()
         t.join(timeout=10)
         self.assertEqual(payloads[0].get("offset"), -1)
-        self.assertEqual(self.ds.telegram_offset, 556)
+        self.assertEqual(self.ds.state.telegram_offset, 556)
         self.assertEqual(payloads[1].get("offset"), 556)
 
 
@@ -523,11 +523,13 @@ class TestEnsureHibernateIdle(DualSleeperTestCase):
         self.get_calls = {"n": 0}
         self.fail_set_for = set()
         schemes = {"省電力": self.SAVER, "高パフォーマンス": self.HIGH, "究極": self.ULTIMATE}
-        for name in ("get_power_scheme_by_keyword", "get_hibernate_idle_seconds", "set_hibernate_idle_seconds", "original_power_plan_guid", "original_power_plan_name"):
+        for name in ("get_power_scheme_by_keyword", "get_hibernate_idle_seconds", "set_hibernate_idle_seconds"):
             self.addCleanup(setattr, ds, name, getattr(ds, name))
+        for name in ("original_power_plan_guid", "original_power_plan_name"):
+            self.addCleanup(setattr, ds.state, name, getattr(ds.state, name))
         ds.get_power_scheme_by_keyword = lambda keyword="": schemes.get(keyword)
-        ds.original_power_plan_guid = self.BALANCED
-        ds.original_power_plan_name = "バランス"
+        ds.state.original_power_plan_guid = self.BALANCED
+        ds.state.original_power_plan_name = "バランス"
 
         def fake_get(guid):
             self.get_calls["n"] += 1
@@ -567,7 +569,7 @@ class TestEnsureHibernateIdle(DualSleeperTestCase):
         self.assertEqual(self.set_calls, [])
 
     def test_original_deduped_with_keyword_guid(self):
-        self.ds.original_power_plan_guid = self.SAVER
+        self.ds.state.original_power_plan_guid = self.SAVER
         self.values = {g: 0 for g in (self.SAVER, self.HIGH, self.ULTIMATE)}
         results = self.ds.ensure_hibernate_idle(self.CFG)
         self.assertEqual(len(results), 3)
@@ -702,8 +704,8 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.assertEqual(rows[1][0]["url"], "https://example.com/wol?x=1")
 
     def test_handle_callback_extend_when_pending(self):
-        self.ds.is_sleep_pending = True
-        self.ds.telegram_extend_request = False
+        self.ds.state.is_sleep_pending = True
+        self.ds.state.telegram_extend_request = False
         sent = []
         answered = []
         self.ds.send_telegram_notification = lambda tok, cid, msg, reply_markup=None: sent.append(msg)
@@ -712,25 +714,25 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         cb = {"id": "cb1", "data": "extend_sleep", "message": {"chat": {"id": 12345}}}
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
 
-        self.assertTrue(self.ds.telegram_extend_request)
+        self.assertTrue(self.ds.state.telegram_extend_request)
         self.assertEqual(answered[0][0], "cb1")
         self.assertEqual(len(sent), 1)
 
     def test_handle_callback_ignores_wrong_chat_or_expired_pending(self):
-        self.ds.is_sleep_pending = True
-        self.ds.telegram_extend_request = False
+        self.ds.state.is_sleep_pending = True
+        self.ds.state.telegram_extend_request = False
         answered = []
         self.ds.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
 
         # 別チャットからは無視
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", {"id": "cb_bad", "data": "extend_sleep", "message": {"chat": {"id": 99999}}})
-        self.assertFalse(self.ds.telegram_extend_request)
+        self.assertFalse(self.ds.state.telegram_extend_request)
         self.assertEqual(answered, [])
 
         # 予告期間終了後は延長せず案内のみ返す
-        self.ds.is_sleep_pending = False
+        self.ds.state.is_sleep_pending = False
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", {"id": "cb2", "data": "extend_sleep", "message": {"chat": {"id": 12345}}})
-        self.assertFalse(self.ds.telegram_extend_request)
+        self.assertFalse(self.ds.state.telegram_extend_request)
         self.assertEqual(answered[0][0], "cb2")
 
     def test_escalating_extend_seconds_and_dedup_within_same_pending(self):
@@ -742,9 +744,9 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         markup_15 = self.ds.build_sleep_pending_reply_markup("", extend_minutes=15)
         self.assertIn("15分", markup_15["inline_keyboard"][0][0]["text"])
 
-        self.ds.is_sleep_pending = True
-        self.ds.telegram_extend_request = False
-        self.ds.telegram_extend_streak = 0
+        self.ds.state.is_sleep_pending = True
+        self.ds.state.telegram_extend_request = False
+        self.ds.state.telegram_extend_streak = 0
         self.ds.send_telegram_notification = lambda *a, **kw: None
         self.ds.answer_telegram_callback_query = lambda *a, **kw: None
 
@@ -752,12 +754,12 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         # 同じ予告中に2回押されても streak は 1 のまま
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
-        self.assertEqual(self.ds.telegram_extend_streak, 1)
+        self.assertEqual(self.ds.state.telegram_extend_streak, 1)
 
         # 次の予告(State 2継続)で押されると streak=2 (15分) になる
-        self.ds.telegram_extend_request = False
+        self.ds.state.telegram_extend_request = False
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
-        self.assertEqual(self.ds.telegram_extend_streak, 2)
+        self.assertEqual(self.ds.state.telegram_extend_streak, 2)
 
 
 class TestWindowsUpdateProtection(DualSleeperTestCase):

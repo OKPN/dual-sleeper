@@ -23,26 +23,35 @@ import re
 import copy
 
 # ==============================================================================
-# 電源プロファイル (Power Scheme) 管理用グローバル変数 ＆ 排他制御ロック
+# 共有状態 (AppState) と共通ユーティリティは ds_state に分離。
+# python_embed (embeddable) ではスクリプトのディレクトリが sys.path に
+# 入らないため、ds_*.py を import する前に自ディレクトリを追加する。
 # ==============================================================================
-state_lock = threading.Lock()
-original_power_plan_guid = None
-original_power_plan_name = None
-is_power_saver_applied = False
-is_ultimate_plan_applied = False
-is_ai_plan_applied = False
-is_cpu_plan_applied = False
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BASE_DIR not in sys.path:
+    sys.path.insert(0, _BASE_DIR)
 
-# 同じ警告を繰り返し出さないための抑制付き警告ログ (ポーリング系の失敗用)
-_LAST_WARN_LOG = {}
+import ds_state
+from ds_state import AppState, app_state, state, get_timestamp, _warn_throttled, _LAST_WARN_LOG
 
-def _warn_throttled(key, message, interval=600.0):
-    """key ごとに interval 秒に1回だけ警告を出す。失敗が続いてもログを洪水にしない。"""
-    now = time.time()
-    if now - _LAST_WARN_LOG.get(key, 0.0) < interval:
-        return
-    _LAST_WARN_LOG[key] = now
-    print(f"\n{get_timestamp()} [警告] {message}")
+_STATE_VAR_NAMES = frozenset({
+    "state_lock", "original_power_plan_guid", "original_power_plan_name",
+    "is_power_saver_applied", "is_ultimate_plan_applied", "is_ai_plan_applied",
+    "is_cpu_plan_applied", "force_power_mode", "current_state_num",
+    "current_idle_sec", "current_net_speed", "current_net_median_speed",
+    "current_net_max_speed", "current_net_baseline_speed",
+    "current_net_dynamic_limit", "current_low_net_sec", "current_gpu_util",
+    "current_media_force_until", "current_status_reason", "telegram_offset",
+    "is_sleep_pending", "telegram_extend_request", "telegram_extend_streak",
+    "lightning_alert_active", "is_lightning_forecast_risk",
+    "hotkey_state2_triggered", "last_hotkey_time", "standby_limit",
+})
+
+def __getattr__(name):
+    # 旧モジュールグローバル名での読み取り互換 (書き込みは app_state.<name> を使うこと)
+    if name in _STATE_VAR_NAMES:
+        return getattr(app_state, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def get_active_power_scheme():
     """現在アクティブな電源プランの (GUID, 名前) を取得します。"""
@@ -120,15 +129,14 @@ def set_power_scheme(guid):
 
 def restore_original_power_scheme():
     """起動時に保存した元の電源プロファイルへ 100% 確実に復元します。"""
-    global is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
-    if (is_power_saver_applied or is_ultimate_plan_applied or is_ai_plan_applied or is_cpu_plan_applied) and original_power_plan_guid:
-        if set_power_scheme(original_power_plan_guid):
-            name_str = f" ({original_power_plan_name})" if original_power_plan_name else ""
+    if (app_state.is_power_saver_applied or app_state.is_ultimate_plan_applied or app_state.is_ai_plan_applied or app_state.is_cpu_plan_applied) and app_state.original_power_plan_guid:
+        if set_power_scheme(app_state.original_power_plan_guid):
+            name_str = f" ({app_state.original_power_plan_name})" if app_state.original_power_plan_name else ""
             print(f"\n{get_timestamp()} [電源プロファイル復元] 元の電源プラン{name_str} へ安全に自動復元しました。")
-            is_power_saver_applied = False
-            is_ultimate_plan_applied = False
-            is_ai_plan_applied = False
-            is_cpu_plan_applied = False
+            app_state.is_power_saver_applied = False
+            app_state.is_ultimate_plan_applied = False
+            app_state.is_ai_plan_applied = False
+            app_state.is_cpu_plan_applied = False
 
 # atexit に登録してアプリ終了時に確実に元に戻す
 atexit.register(restore_original_power_scheme)
@@ -186,8 +194,8 @@ def collect_hibernate_idle_targets():
     dual_sleeper がスリープ突入時にアクティブにしうるプランの閉じた集合です:
     復元対象の元プラン + 省電力 + 高パフォーマンス + 究極のパフォーマンス。"""
     targets = {}
-    if original_power_plan_guid:
-        targets[original_power_plan_guid.lower()] = original_power_plan_name or "元の電源プラン"
+    if app_state.original_power_plan_guid:
+        targets[app_state.original_power_plan_guid.lower()] = app_state.original_power_plan_name or "元の電源プラン"
     for keyword, label in (("省電力", "省電力"), ("高パフォーマンス", "高パフォーマンス"), ("究極", "究極のパフォーマンス")):
         guid = get_power_scheme_by_keyword(keyword)
         if guid:
@@ -281,26 +289,6 @@ HWND_BROADCAST = 0xFFFF
 WM_SYSCOMMAND = 0x0112
 SC_MONITORPOWER = 0xF170
 
-# グローバルステータス変数 (Telegramリモートスレッド共有用)
-force_power_mode = None
-current_state_num = 0
-current_idle_sec = 0.0
-current_net_speed = 0.0
-current_net_median_speed = 0.0
-current_net_max_speed = 0.0
-current_net_baseline_speed = 0.0
-current_net_dynamic_limit = 20.0
-current_low_net_sec = 0.0
-current_gpu_util = 0
-current_media_force_until = 0.0
-current_status_reason = "通常"
-telegram_offset = 0
-
-# Telegram割り込みスリープ延長用グローバル変数
-is_sleep_pending = False
-telegram_extend_request = False
-telegram_extend_streak = 0
-
 
 def calculate_telegram_extend_seconds(streak_count, base_sec=600, step_sec=300, max_sec=3600):
     """State 2 連続延長回数に応じたスリープ延長秒数を返す (10分, 15分, 20分... 最大60分)。"""
@@ -309,14 +297,6 @@ def calculate_telegram_extend_seconds(streak_count, base_sec=600, step_sec=300, 
     if max_sec > 0:
         sec = min(sec, int(max_sec))
     return sec
-
-# 落雷保護警戒グローバル変数
-lightning_alert_active = False
-is_lightning_forecast_risk = False
-
-# HyperKey (Win + Ctrl + Shift + Alt + M) 即時消灯トリガー用グローバル変数
-hotkey_state2_triggered = False
-last_hotkey_time = 0.0
 
 # コントローラー前回の入力状態記憶用辞書 (プレイヤー0〜3: デッドゾーン対応)
 last_controller_states = {}
@@ -2402,13 +2382,8 @@ def save_config(config):
     except Exception as e:
         print(f"[エラー] 設定の保存に失敗しました: {e}")
 
-def get_timestamp():
-    """現在の時刻を [MM/DD HH:MM:SS] フォーマットの文字列で返します。"""
-    return datetime.datetime.now().strftime("[%m/%d %H:%M:%S]")
-
 def hotkey_worker():
     """HyperKey (Win + Ctrl + Shift + Alt + M) を監視するバックグラウンドスレッド"""
-    global hotkey_state2_triggered
     try:
         user32 = ctypes.windll.user32
         HOTKEY_ID = 1001
@@ -2425,7 +2400,7 @@ def hotkey_worker():
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
                 if msg.message == 0x0312: # WM_HOTKEY
                     if msg.wParam == HOTKEY_ID:
-                        hotkey_state2_triggered = True
+                        app_state.hotkey_state2_triggered = True
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
             user32.UnregisterHotKey(None, HOTKEY_ID)
@@ -2436,7 +2411,6 @@ def hotkey_worker():
 
 def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
     """Telegramインラインボタン押下時のコールバックイベントを処理します。"""
-    global telegram_extend_request, telegram_extend_streak
     if not isinstance(cb, dict):
         return
     cb_msg = cb.get("message") or {}
@@ -2447,12 +2421,12 @@ def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
     cb_id = cb.get("id", "")
     cb_data = cb.get("data", "")
     if cb_data == "extend_sleep":
-        if is_sleep_pending:
-            with state_lock:
-                if not telegram_extend_request:
-                    telegram_extend_streak += 1
-                telegram_extend_request = True
-                cur_streak = telegram_extend_streak
+        if app_state.is_sleep_pending:
+            with app_state.state_lock:
+                if not app_state.telegram_extend_request:
+                    app_state.telegram_extend_streak += 1
+                app_state.telegram_extend_request = True
+                cur_streak = app_state.telegram_extend_streak
             ext_min = calculate_telegram_extend_seconds(cur_streak) // 60
             answer_telegram_callback_query(bot_token, cb_id, f"⏳ スリープ移行を{ext_min}分間延長しました！(連続{cur_streak}回目)")
             reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に **{ext_min}分間** 延長しました。(連続{cur_streak}回目 / モニター消灯状態維持)"
@@ -2464,8 +2438,6 @@ def _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb):
 
 def telegram_worker(bot_token, chat_id, pc_name):
     """Telegramのロングポーリング受信を専門に行う非同期ワーカースレッドです。"""
-    global force_power_mode, telegram_offset
-    global telegram_extend_request, telegram_extend_streak
     
     if not bot_token or not chat_id:
         return
@@ -2484,7 +2456,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
         with urllib.request.urlopen(req, timeout=10) as response:
             res_data = json.loads(response.read().decode("utf-8"))
             if res_data.get("ok") and res_data.get("result"):
-                telegram_offset = res_data["result"][-1]["update_id"] + 1
+                app_state.telegram_offset = res_data["result"][-1]["update_id"] + 1
     except Exception as e:
         print(f"{get_timestamp()} [警告] Telegram の初期 offset 取得に失敗しました (古い更新を処理する可能性があります): {e}")
 
@@ -2492,7 +2464,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
         try:
             url = f"https://api.telegram.org/bot{bot_token}/getUpdates"
             payload = {
-                "offset": telegram_offset,
+                "offset": app_state.telegram_offset,
                 "timeout": 30, # 30秒間Telegramサーバー側で接続を維持（ロングポーリング）
                 "allowed_updates": ["message", "callback_query"]
             }
@@ -2509,7 +2481,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     continue
                     
                 for update in res_data.get("result", []):
-                    telegram_offset = update["update_id"] + 1
+                    app_state.telegram_offset = update["update_id"] + 1
                     cb = update.get("callback_query")
                     if cb:
                         _handle_telegram_callback_query(bot_token, chat_id, pc_name, cb)
@@ -2528,12 +2500,12 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         continue
                         
                     # ===== スリープ警告中の割り込み処理 =====
-                    if is_sleep_pending:
-                        with state_lock:
-                            if not telegram_extend_request:
-                                telegram_extend_streak += 1
-                            telegram_extend_request = True
-                            cur_streak = telegram_extend_streak
+                    if app_state.is_sleep_pending:
+                        with app_state.state_lock:
+                            if not app_state.telegram_extend_request:
+                                app_state.telegram_extend_streak += 1
+                            app_state.telegram_extend_request = True
+                            cur_streak = app_state.telegram_extend_streak
                         ext_min = calculate_telegram_extend_seconds(cur_streak) // 60
                         reply_text = f"🟢 **[{pc_name}]** スリープ移行を一時的に **{ext_min}分間** 延長しました。(連続{cur_streak}回目 / モニター消灯状態維持)"
                         print(f"\n{get_timestamp()} [リモート設定] Telegramから割り込み入力を受信したため、スリープ移行を{ext_min}分間延長します（連続{cur_streak}回目）。")
@@ -2557,22 +2529,22 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         }
                         
                         # 引数が直接指定されている場合は優先適用
-                        with state_lock:
+                        with app_state.state_lock:
                             if len(text_parts) > 1:
                                 sub_cmd = text_parts[1]
                                 if sub_cmd in ("sleep", "s"):
-                                    force_power_mode = "sleep"
+                                    app_state.force_power_mode = "sleep"
                                 elif sub_cmd in ("hibernate", "h"):
-                                    force_power_mode = "hibernate"
+                                    app_state.force_power_mode = "hibernate"
                                 elif sub_cmd in ("cancel", "c", "off", "none"):
-                                    force_power_mode = None
+                                    app_state.force_power_mode = None
                                 else:
-                                    force_power_mode = "invalid"
+                                    app_state.force_power_mode = "invalid"
                             else:
                                 # 引数なしはトグル
-                                force_power_mode = next_power_modes.get(force_power_mode, None)
+                                app_state.force_power_mode = next_power_modes.get(app_state.force_power_mode, None)
                             
-                        if force_power_mode == "invalid":
+                        if app_state.force_power_mode == "invalid":
                             reply_text = f"❌ **[{pc_name}]** 無効な予約モードです。`sleep` とだけ送信して切り替えてください。"
                         else:
                             mode_labels = {
@@ -2587,22 +2559,22 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             }
                             reply_text = (
                                 f"🟢 **[{pc_name}] 電源予約設定**\n"
-                                f"電源予約を `{mode_labels[force_power_mode]}` に変更しました。\n\n"
-                                f"※次回 `sleep` と送信すると、次のモード (`{next_labels[force_power_mode]}`) に切り替わります。"
+                                f"電源予約を `{mode_labels[app_state.force_power_mode]}` に変更しました。\n\n"
+                                f"※次回 `sleep` と送信すると、次のモード (`{next_labels[app_state.force_power_mode]}`) に切り替わります。"
                             )
-                            print(f"\n{get_timestamp()} [リモート予約] Telegramから電源予約変更を受信: {str(force_power_mode).upper()}")
+                            print(f"\n{get_timestamp()} [リモート予約] Telegramから電源予約変更を受信: {str(app_state.force_power_mode).upper()}")
                     
                     # 2. status コマンドのハンドリング（中央値・最高通信速度の表示拡張）
                     elif cmd in ("/status", "status"):
                         state_names = {0: "通常状態 (State 0)", 1: "通信監視中 (State 1)", 2: "消灯中 (State 2)"}
-                        state_str = state_names.get(current_state_num, "不明")
+                        state_str = state_names.get(app_state.current_state_num, "不明")
                         
                         mode_labels = {
                             "sleep": "強制スタンバイ (スリープ)",
                             "hibernate": "強制休止状態 (ハイバネート)",
                             None: "なし (通常動作)"
                         }
-                        mode_str = mode_labels.get(force_power_mode, "なし")
+                        mode_str = mode_labels.get(app_state.force_power_mode, "なし")
                         
                         config_tmp = load_config()
                         server_mode_val = get_server_mode_type(config_tmp)
@@ -2615,22 +2587,22 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         
                         # 強制点灯状態の文字列生成
                         now_t = time.time()
-                        if now_t < current_media_force_until and current_media_force_until > 0:
-                            rem_sec = int(current_media_force_until - now_t)
+                        if now_t < app_state.current_media_force_until and app_state.current_media_force_until > 0:
+                            rem_sec = int(app_state.current_media_force_until - now_t)
                             media_str = f"有効 (残り {rem_sec} 秒)"
                         else:
                             media_str = "なし"
                         
                         # 通信速度テキスト（中央値・最高表示）
-                        if current_state_num in (1, 2) and current_low_net_sec > 0:
-                            net_str = f"中央値 {current_net_median_speed:.1f} KB/s (最高: {current_net_max_speed:.1f} KB/s)"
+                        if app_state.current_state_num in (1, 2) and app_state.current_low_net_sec > 0:
+                            net_str = f"中央値 {app_state.current_net_median_speed:.1f} KB/s (最高: {app_state.current_net_max_speed:.1f} KB/s)"
                         else:
-                            net_str = f"{current_net_speed:.1f} KB/s (瞬間値)"
+                            net_str = f"{app_state.current_net_speed:.1f} KB/s (瞬間値)"
                         
                         # 落雷警戒ステータス
-                        if globals().get("lightning_alert_active", False):
+                        if app_state.lightning_alert_active:
                             lightning_status_str = "⚡️ 落雷発生中！ (DANGER)"
-                        elif globals().get("is_lightning_forecast_risk", False):
+                        elif app_state.is_lightning_forecast_risk:
                             lightning_status_str = "⚡️ autoハイバネート待機中 (WARNING)"
                         else:
                             lightning_status_str = "☀️ 通常 (NORMAL)"
@@ -2638,14 +2610,14 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         # 電源プロファイル（プラン）ステータスの動的生成
                         p_cfg_status = config_tmp.get("power_plan_control", {})
                         active_guid_now, active_name_now = get_active_power_scheme()
-                        disp_plan_name = active_name_now or original_power_plan_name or "通常プラン"
+                        disp_plan_name = active_name_now or app_state.original_power_plan_name or "通常プラン"
                         
                         if p_cfg_status.get("enabled", False):
-                            if is_power_saver_applied:
+                            if app_state.is_power_saver_applied:
                                 power_plan_str = f"🍃 {disp_plan_name} (省電力切替中)"
-                            elif is_ultimate_plan_applied:
+                            elif app_state.is_ultimate_plan_applied:
                                 power_plan_str = f"🎮 {disp_plan_name} (ゲーム昇格中)"
-                            elif is_ai_plan_applied:
+                            elif app_state.is_ai_plan_applied:
                                 power_plan_str = f"🤖 {disp_plan_name} (AI昇格中)"
                             else:
                                 power_plan_str = f"⚡ {disp_plan_name} (通常運用中)"
@@ -2654,21 +2626,21 @@ def telegram_worker(bot_token, chat_id, pc_name):
 
                         # 残りカウントダウン時間のフォーマット生成
                         rem_sec = 0
-                        if current_state_num == 2:
+                        if app_state.current_state_num == 2:
                             # State 2 (消灯中): スリープ/休止までの残り時間
-                            st_limit = globals().get("standby_limit", 300)
-                            rem_sec = max(0, int(st_limit - current_low_net_sec))
+                            st_limit = app_state.standby_limit
+                            rem_sec = max(0, int(st_limit - app_state.current_low_net_sec))
                             rem_label = "スリープまで残り"
-                        elif current_state_num == 1:
+                        elif app_state.current_state_num == 1:
                             # State 1 (通信監視中): 低通信確認が完了して消灯するまでの残り時間
                             chk_dur = config_tmp.get("network_check_duration_seconds", 30)
-                            rem_sec = max(0, int(chk_dur - current_low_net_sec))
+                            rem_sec = max(0, int(chk_dur - app_state.current_low_net_sec))
                             rem_label = "消灯まで残り"
                         else:
                             # State 0 (通常状態): 無操作判定時間までの残り ＋ 通信監視時間 (30秒) の総残り時間
                             idle_lim = config_tmp.get("idle_limit_seconds", 120)
                             chk_dur = config_tmp.get("network_check_duration_seconds", 30)
-                            rem_sec = max(0, int(max(0, idle_lim - current_idle_sec) + chk_dur))
+                            rem_sec = max(0, int(max(0, idle_lim - app_state.current_idle_sec) + chk_dur))
                             rem_label = "消灯まで残り"
                             
                         if rem_sec >= 60:
@@ -2677,7 +2649,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                             rem_time_str = f"`{rem_sec}秒`"
 
                         margin_kbs = float(config_tmp.get("dynamic_network_margin_kbs", config_tmp.get("network_limit_kbs", 30.0)))
-                        base_sp = float(globals().get("current_net_baseline_speed", 0.0))
+                        base_sp = float(app_state.current_net_baseline_speed)
                         calc_limit = max(margin_kbs, base_sp + margin_kbs)
                         dyn_limit_str = f"{calc_limit:.1f} KB/s (ベース {base_sp:.1f} + マージン {margin_kbs:.1f} KB/s)"
 
@@ -2710,13 +2682,13 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         reply_text = (
                             f"📊 **[{pc_name}] 現在のステータス**\n"
                             f"·状態: {state_str}\n"
-                            f"·判定: `{current_status_reason}`\n"
+                            f"·判定: `{app_state.current_status_reason}`\n"
                             f"·電源プラン: `{power_plan_str}`\n"
-                            f"·無操作時間: {current_idle_sec:.1f} 秒\n"
+                            f"·無操作時間: {app_state.current_idle_sec:.1f} 秒\n"
                             f"·通信速度: {net_str}\n"
                             f"·動的通信上限: `{dyn_limit_str}`\n"
                             f"·{rem_label}: {rem_time_str}\n"
-                            f"·GPU使用率: {current_gpu_util} %\n"
+                            f"·GPU使用率: {app_state.current_gpu_util} %\n"
                             f"·ゲームサーバ保護: `{game_srv_str}`\n"
                             f"·WSL SSH保護: `{wsl_srv_str}`\n"
                             f"·WSL GPU保護: `{wsl_gpu_str}`\n"
@@ -2768,9 +2740,9 @@ def telegram_worker(bot_token, chat_id, pc_name):
                     
                     # 3.5 雷警報への即応ハンドリング (警報通知で案内している「1」/「h」単独返信)
                     #     警報発令中・予報警戒中のみ有効。通常時の誤入力では予約しない
-                    elif cmd in ("1", "h") and (lightning_alert_active or is_lightning_forecast_risk):
-                        with state_lock:
-                            force_power_mode = "hibernate"
+                    elif cmd in ("1", "h") and (app_state.lightning_alert_active or app_state.is_lightning_forecast_risk):
+                        with app_state.state_lock:
+                            app_state.force_power_mode = "hibernate"
                         reply_text = (
                             f"⚡ **[{pc_name}] 休止状態（ハイバネート）予約を受け付けました**\n"
                             f"落雷警報への応答として、電源予約を `強制休止状態 (ハイバネート)` に設定しました。"
@@ -2807,10 +2779,6 @@ def telegram_worker(bot_token, chat_id, pc_name):
             time.sleep(5)
 
 def main():
-    global force_power_mode, standby_limit
-    global original_power_plan_guid, original_power_plan_name, is_power_saver_applied, is_ultimate_plan_applied, is_ai_plan_applied, is_cpu_plan_applied
-    global current_state_num, current_idle_sec, current_net_speed, current_net_median_speed, current_net_max_speed, current_net_baseline_speed, current_net_dynamic_limit, current_low_net_sec, current_gpu_util, current_media_force_until, current_status_reason
-    global is_sleep_pending, telegram_extend_request, telegram_extend_streak, hotkey_state2_triggered, last_hotkey_time
 
     # 簡易編集モードを無効化
     disable_quick_edit()
@@ -2855,9 +2823,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     print(f"  ・通信監視時間        : {config['network_check_duration_seconds']} 秒")
     print(f"  ・監視ポーリング間隔  : {config['check_interval_seconds']} 秒")
     
-    standby_limit = config.get("standby_after_monitor_off_seconds", 0)
-    if standby_limit > 0:
-        print(f"  ・システムスリープ遅延: {standby_limit} 秒 (モニター消灯後)")
+    app_state.standby_limit = config.get("standby_after_monitor_off_seconds", 0)
+    if app_state.standby_limit > 0:
+        print(f"  ・システムスリープ遅延: {app_state.standby_limit} 秒 (モニター消灯後)")
         ppc_tmp = config.get("power_plan_control", {})
         hib_sec = ppc_tmp.get("hibernate_after_standby_seconds", 0)
         if ppc_tmp.get("enabled", False) and hib_sec:
@@ -3029,24 +2997,24 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
         if user_def_plan:
             target_guid = get_power_scheme_by_keyword(user_def_plan)
             if target_guid:
-                original_power_plan_guid = target_guid
-                original_power_plan_name = user_def_plan
-                print(f"{get_timestamp()} [電源プロファイル制御] 設定指定の元プラン ({original_power_plan_name}) を復元対象として固定保存しました。")
+                app_state.original_power_plan_guid = target_guid
+                app_state.original_power_plan_name = user_def_plan
+                print(f"{get_timestamp()} [電源プロファイル制御] 設定指定の元プラン ({app_state.original_power_plan_name}) を復元対象として固定保存しました。")
         
-        if not original_power_plan_guid:
+        if not app_state.original_power_plan_guid:
             act_guid, act_name = get_active_power_scheme()
             # 安全ガード: 万が一起動時に「省電力」になっていた場合は「バランス」をデフォルト元プランとして安全保存
             if act_name and ("省電力" in act_name.lower() or "saver" in act_name.lower() or act_guid == "a1841308-3541-4fab-bc81-f71556f20b4a"):
                 bal_guid = get_power_scheme_by_keyword("バランス")
                 if bal_guid:
-                    original_power_plan_guid = bal_guid
-                    original_power_plan_name = "バランス (自動補正)"
+                    app_state.original_power_plan_guid = bal_guid
+                    app_state.original_power_plan_name = "バランス (自動補正)"
                     print(f"{get_timestamp()} [電源プロファイル制御] 起動時プランが「省電力」だったため、復元対象を「バランス (自動補正)」へ安全保存しました。")
             
-            if not original_power_plan_guid and act_guid:
-                original_power_plan_guid = act_guid
-                original_power_plan_name = act_name
-                name_str = f" ({original_power_plan_name})" if original_power_plan_name else ""
+            if not app_state.original_power_plan_guid and act_guid:
+                app_state.original_power_plan_guid = act_guid
+                app_state.original_power_plan_name = act_name
+                name_str = f" ({app_state.original_power_plan_name})" if app_state.original_power_plan_name else ""
                 print(f"{get_timestamp()} [電源プロファイル制御] 元の電源プラン{name_str} を安全保存しました。")
 
     # スタンバイ→休止の自動移行 (電源プランの HIBERNATEIDLE) を管理対象プランへ反映
@@ -3095,7 +3063,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     ai_session_max_gpu = 0.0
     ai_session_drop_start_time = None
     
-    standby_limit = config.get("standby_after_monitor_off_seconds", 300)
+    app_state.standby_limit = config.get("standby_after_monitor_off_seconds", 300)
     
     # 通信監視区間・消灯区間の速度統計（中央値・最高計算用）
     interval_speeds = []
@@ -3125,10 +3093,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     extended_standby_limit = 0
 
     # 落雷保護監視用変数
-    global lightning_alert_active, is_lightning_forecast_risk
     last_lightning_check_time = 0
-    lightning_alert_active = False
-    is_lightning_forecast_risk = False
+    app_state.lightning_alert_active = False
+    app_state.is_lightning_forecast_risk = False
 
     while True:
         try:
@@ -3147,16 +3114,16 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     break
 
                 # ===== グローバルホットキー (Win + Ctrl + Shift + Alt + M) トグル判定 =====
-                if hotkey_state2_triggered:
-                    hotkey_state2_triggered = False
+                if app_state.hotkey_state2_triggered:
+                    app_state.hotkey_state2_triggered = False
                     now_t = time.time()
                     
                     # 1.5秒以内の連続・リピート入力を完全にガード（連打による「点灯➔即消灯」の防止）
-                    if now_t - last_hotkey_time >= 1.5:
-                        last_hotkey_time = now_t
+                    if now_t - app_state.last_hotkey_time >= 1.5:
+                        app_state.last_hotkey_time = now_t
                         # 手動消灯の時はメディア強制点灯モードも完全に打ち切る
                         media_force_on_until = 0
-                        current_media_force_until = 0.0
+                        app_state.current_media_force_until = 0.0
                         last_detected_media_title = ""
                         interval_speeds.clear()
                         
@@ -3168,9 +3135,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             last_wakeup_time = time.time()
                             net_monitor.get_speed()
                             extended_standby_limit = 0
-                            force_power_mode = None
-                            with state_lock:
-                                telegram_extend_streak = 0
+                            app_state.force_power_mode = None
+                            with app_state.state_lock:
+                                app_state.telegram_extend_streak = 0
                         else:
                             # 点灯中 (State 0 または 1) の場合は、即座にモニターを消灯して State 2 へ遷移
                             print(f"\n{get_timestamp()} [ホットキー] HyperKey 検知: 即座にモニターを消灯し「消灯状態 (State 2)」へ遷移します。")
@@ -3199,11 +3166,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 "sleep": "hibernate",
                                 "hibernate": None
                             }
-                            force_power_mode = next_power_modes.get(force_power_mode, None)
+                            app_state.force_power_mode = next_power_modes.get(app_state.force_power_mode, None)
                             
-                            if force_power_mode == "sleep":
+                            if app_state.force_power_mode == "sleep":
                                 print(f"\n{get_timestamp()} [手動予約] 次回スリープ移行時、強制的に「スタンバイ (スリープ)」を実行します。(復帰時にリセット)")
-                            elif force_power_mode == "hibernate":
+                            elif app_state.force_power_mode == "hibernate":
                                 print(f"\n{get_timestamp()} [手動予約] 次回スリープ移行時、強制的に「休止状態 (ハイバネート)」を実行します。(復帰時にリセット)")
                             else:
                                 print(f"\n{get_timestamp()} [手動予約] 予約された電源モードを解除しました。(通常動作に戻ります)")
@@ -3250,8 +3217,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     h_capes_12_alert = res_alert[8] if len(res_alert) >= 9 else []
                     
                     if fc_enabled:
-                        if is_fc_thunder and not is_lightning_forecast_risk:
-                            is_lightning_forecast_risk = True
+                        if is_fc_thunder and not app_state.is_lightning_forecast_risk:
+                            app_state.is_lightning_forecast_risk = True
                             print(f"\n{get_timestamp()} [雷予報検知] ⚡ {fc_msg} が検出されたため、離席スリープの動作を「休止状態（ハイバネート）」へ一時昇格します。({clear_time_info})")
                             
                             c_thresh_n = float(lightning_cfg.get("cape_threshold", 2500))
@@ -3272,8 +3239,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 is_weather_alert=True,
                                 weather_title="⚡️ 落雷予兆警戒モード発動 (WARNING)"
                             )
-                        elif not is_fc_thunder and is_lightning_forecast_risk:
-                            is_lightning_forecast_risk = False
+                        elif not is_fc_thunder and app_state.is_lightning_forecast_risk:
+                            app_state.is_lightning_forecast_risk = False
                             print(f"\n{get_timestamp()} [雷予報解除] 大気の不安定度が下がり警戒ラインを通過したため、スリープ動作の昇格を解除しました。")
                             send_notifications(
                                 config,
@@ -3284,11 +3251,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 weather_title="🌤️ 落雷予兆警戒モード解除 (CLEAR)"
                             )
                     else:
-                        is_lightning_forecast_risk = False
+                        app_state.is_lightning_forecast_risk = False
                     
                     if is_thunder:
-                        if not lightning_alert_active:
-                            lightning_alert_active = True
+                        if not app_state.lightning_alert_active:
+                            app_state.lightning_alert_active = True
                             hib_mode = get_auto_hibernate_mode(lightning_cfg)
                             should_auto_hibernate = (
                                 hib_mode == "always" or 
@@ -3323,8 +3290,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     weather_title="⚡️ 大気超不安定・落雷警戒アラート (WARNING)"
                                 )
                     else:
-                        if lightning_alert_active:
-                            lightning_alert_active = False
+                        if app_state.lightning_alert_active:
+                            app_state.lightning_alert_active = False
                             print(f"\n{get_timestamp()} [落雷警報解除] 端末周辺の大気不安定・落雷警報が解除されました。")
                             send_notifications(
                                 config,
@@ -3360,11 +3327,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     retry_start_time = None
                     has_sent_10min_warning = False
                     extended_standby_limit = 0
-                    force_power_mode = None
-                    with state_lock:
-                        telegram_extend_streak = 0
+                    app_state.force_power_mode = None
+                    with app_state.state_lock:
+                        app_state.telegram_extend_streak = 0
                     media_force_on_until = 0
-                    current_media_force_until = 0.0
+                    app_state.current_media_force_until = 0.0
                     timed_port_first_active_time = None
                     timed_port_notified_expired = False
                     state2_mid_net_first_reset_time = None
@@ -3379,8 +3346,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
             # グローバル通信ステータスの毎ループリアルタイム同期
             margin_kbs = config.get("dynamic_network_margin_kbs", 20.0)
-            current_net_baseline_speed = net_monitor.get_baseline_speed()
-            current_net_dynamic_limit = net_monitor.get_dynamic_threshold(margin_kbs)
+            app_state.current_net_baseline_speed = net_monitor.get_baseline_speed()
+            app_state.current_net_dynamic_limit = net_monitor.get_dynamic_threshold(margin_kbs)
             
             # ===== 大容量ダウンロード / 高通信完了通知判定 (download_completion_notification) =====
             dl_notify_cfg = config.get("download_completion_notification", {})
@@ -3470,7 +3437,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     # 指定された延長時間（秒）をセット
                     target_duration = 600.0 if has_media else custom_duration
                     media_force_on_until = time.time() + target_duration
-                    current_media_force_until = media_force_on_until
+                    app_state.current_media_force_until = media_force_on_until
                     key_label = f" (キー: {matched_key})" if matched_key else ""
                     print(f"\n{get_timestamp()} [登録条件検知] 強制点灯対象{key_label}（...{current_title[-40:]}）のオープンを検知しました。{int(target_duration // 60)}分間 ({int(target_duration)}秒) の強制点灯モードに入ります。")
             elif media_force_on_until == 0:
@@ -3505,14 +3472,14 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             # 雷警戒・雷予報モード中の State 2 スリープ遅延個別自動適用 (extended_standby_on_alert)
             ext_alert_cfg = config.get("lightning_protection", {}).get("extended_standby_on_alert", {})
             if isinstance(ext_alert_cfg, dict) and ext_alert_cfg.get("enabled", True):
-                if is_lightning_forecast_risk or lightning_alert_active:
+                if app_state.is_lightning_forecast_risk or app_state.lightning_alert_active:
                     raw_standby_limit = ext_alert_cfg.get("standby_seconds", 1200)
 
             # 一時的な延長がセットされている場合は、それを最優先する
             if extended_standby_limit > 0:
-                standby_limit = extended_standby_limit
+                app_state.standby_limit = extended_standby_limit
             else:
-                standby_limit = raw_standby_limit
+                app_state.standby_limit = raw_standby_limit
 
             # ===== 【メディア強制点灯モード処理】 =====
             is_media_forced = (time.time() < media_force_on_until and media_force_on_until > 0)
@@ -3524,7 +3491,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     elif time.time() - media_title_absent_start_time >= 5.0: # 一時的切り替えではない本物のクローズ
                         print(f"\n{get_timestamp()} [状態遷移] 対象ウィンドウが閉じられた（5秒間不在）ため、強制点灯モードを即座にキャンセルして通常監視（State 0）へ復帰します。")
                         media_force_on_until = 0
-                        current_media_force_until = 0.0
+                        app_state.current_media_force_until = 0.0
                         last_detected_media_title = ""
                         last_detected_media_key = ""
                         media_title_absent_start_time = None
@@ -3537,23 +3504,23 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
                 # 強制点灯中は監視タイマーの基点を現在にし続ける
                 last_wakeup_time = time.time()
-                current_state_num = 0
-                current_idle_sec = 0.0
-                current_net_speed = speed
-                current_net_median_speed = speed
-                current_net_max_speed = speed
-                current_low_net_sec = 0.0
-                current_media_force_until = media_force_on_until
-                current_status_reason = "🎬 メディア/登録タイトル再生中"
+                app_state.current_state_num = 0
+                app_state.current_idle_sec = 0.0
+                app_state.current_net_speed = speed
+                app_state.current_net_median_speed = speed
+                app_state.current_net_max_speed = speed
+                app_state.current_low_net_sec = 0.0
+                app_state.current_media_force_until = media_force_on_until
+                app_state.current_status_reason = "🎬 メディア/登録タイトル再生中"
                 
                 # GPUステータスの更新
                 gpu_limit = config.get("gpu_limit_percent", 0)
                 gpu_procs = config.get("gpu_protect_processes", [])
                 gpu_min_vram_mb = config.get("gpu_protect_min_vram_mb", 500)
                 gpu_util, gpu_protect_active = get_gpu_status(gpu_procs, min_vram_mb=gpu_min_vram_mb)
-                current_gpu_util = gpu_util
+                app_state.current_gpu_util = gpu_util
                 
-                mode_status = f" | 予約: {force_power_mode.upper() if force_power_mode else 'なし'}"
+                mode_status = f" | 予約: {app_state.force_power_mode.upper() if app_state.force_power_mode else 'なし'}"
                 print(f"\r{get_timestamp()} [メディア強制点灯中] 残り時間: {int(media_force_on_until - current_time)}秒 | 通信: {speed:.1f} KB/s{mode_status}  ", end="", flush=True)
                 continue
             elif media_force_on_until > 0:
@@ -3565,7 +3532,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 tag_label = last_detected_media_key if last_detected_media_key else (last_detected_media_title[-30:] if last_detected_media_title else "")
                 print(f"\n{get_timestamp()} [ガード記録] 登録条件（{tag_label}）の強制点灯を消化したため、操作復帰まで連続再反応を防止ガードします。")
                 media_force_on_until = 0 # タイマーをクリア
-                current_media_force_until = 0.0
+                app_state.current_media_force_until = 0.0
                 last_detected_media_title = ""
                 last_detected_media_key = ""
                 state = 1 # 直接「通信監視状態 (State 1)」へ遷移！
@@ -3575,7 +3542,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 print(f"\n{get_timestamp()} [状態遷移] メディア強制点灯時間が終了しました。放置の可能性があるため、通信監視状態（State 1）へダイレクト移行します。")
                 continue
             else:
-                current_media_force_until = 0.0
+                app_state.current_media_force_until = 0.0
 
             # 物理入力(KB/マウス/コントローラー)の時刻と、モニター復帰時刻の最も新しいものを最終アクティブ時間とする
             effective_active_time = max(physical_active_time, last_wakeup_time, last_controller_input_time)
@@ -3588,23 +3555,23 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 max_sp = max(interval_speeds) if interval_speeds else speed
                 
                 if state == 1:
-                    current_low_net_sec = time.monotonic() - low_net_start_time
+                    app_state.current_low_net_sec = time.monotonic() - low_net_start_time
                 else:
-                    current_low_net_sec = time.monotonic() - low_net_standby_start_time
+                    app_state.current_low_net_sec = time.monotonic() - low_net_standby_start_time
             else:
                 median_sp = speed
                 max_sp = speed
-                current_low_net_sec = 0.0
+                app_state.current_low_net_sec = 0.0
 
-            current_net_median_speed = median_sp
-            current_net_max_speed = max_sp
+            app_state.current_net_median_speed = median_sp
+            app_state.current_net_max_speed = max_sp
 
             # GPUステータスおよびWASAPIオーディオセッション測定
             gpu_limit = config.get("gpu_limit_percent", 0)
             gpu_procs = config.get("gpu_protect_processes", [])
             gpu_min_vram_mb = config.get("gpu_protect_min_vram_mb", 500)
             gpu_util, gpu_protect_active = get_gpu_status(gpu_procs, min_vram_mb=gpu_min_vram_mb)
-            current_gpu_util = gpu_util
+            app_state.current_gpu_util = gpu_util
             
             # CPU使用率測定 (psutil)
             try:
@@ -3698,50 +3665,50 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     game_gpu_idle_start_time = None
                     if is_ai_active:
                         ai_gpu_idle_start_time = None
-                    if not is_ai_plan_applied and not is_cpu_plan_applied:
+                    if not app_state.is_ai_plan_applied and not app_state.is_cpu_plan_applied:
                         high_guid = get_power_scheme_by_keyword("高パフォーマンス")
                         if high_guid and set_power_scheme(high_guid):
                             if is_cpu_heavy:
-                                is_cpu_plan_applied = True
-                                is_ai_plan_applied = False
+                                app_state.is_cpu_plan_applied = True
+                                app_state.is_ai_plan_applied = False
                                 tag = f"CPU高負荷 (CPU: {current_cpu_util:.1f}% {cpu_dur_limit}秒継続)"
                             else:
-                                is_ai_plan_applied = True
-                                is_cpu_plan_applied = False
+                                app_state.is_ai_plan_applied = True
+                                app_state.is_cpu_plan_applied = False
                                 tag = f"AI利用 (Python GPU: {gpu_util}%)"
-                            is_power_saver_applied = False
-                            is_ultimate_plan_applied = False
+                            app_state.is_power_saver_applied = False
+                            app_state.is_ultimate_plan_applied = False
                             print(f"\n{get_timestamp()} [電源プロファイル昇格] {tag} を検知したため、「高パフォーマンス」へ自動切り替えました。")
 
                 # 🥈 第 2 優先: ゲーム中判定 (GPU 30%以上)
                 elif is_game_active:
                     ai_gpu_idle_start_time = None
                     cpu_heavy_start_time = None
-                    if not is_ultimate_plan_applied:
+                    if not app_state.is_ultimate_plan_applied:
                         ult_guid = get_power_scheme_by_keyword("究極") or get_power_scheme_by_keyword("高パフォーマンス")
                         if ult_guid and set_power_scheme(ult_guid):
-                            is_ultimate_plan_applied = True
-                            is_power_saver_applied = False
-                            is_ai_plan_applied = False
-                            is_cpu_plan_applied = False
+                            app_state.is_ultimate_plan_applied = True
+                            app_state.is_power_saver_applied = False
+                            app_state.is_ai_plan_applied = False
+                            app_state.is_cpu_plan_applied = False
                             print(f"\n{get_timestamp()} [電源プロファイル昇格] ゲーム稼働 (GPU: {gpu_util}%) を検知したため、「究極のパフォーマンス」へ自動切り替えました。")
 
                 # 🥉 復帰判定 (ヒステリシス考慮)
                 else:
-                    if is_cpu_plan_applied:
+                    if app_state.is_cpu_plan_applied:
                         if cpu_heavy_start_time is None:
                             cpu_heavy_start_time = time.monotonic()
                         elif time.monotonic() - cpu_heavy_start_time >= 5.0:
                             restore_original_power_scheme()
                             cpu_heavy_start_time = None
-                    elif is_ai_plan_applied:
+                    elif app_state.is_ai_plan_applied:
                         ai_cooldown = float(p_cfg.get("ai_plan_cooldown_seconds", 180.0))
                         if ai_gpu_idle_start_time is None:
                             ai_gpu_idle_start_time = time.monotonic()
                         elif time.monotonic() - ai_gpu_idle_start_time >= ai_cooldown:
                             restore_original_power_scheme()
                             ai_gpu_idle_start_time = None
-                    elif is_ultimate_plan_applied:
+                    elif app_state.is_ultimate_plan_applied:
                         if game_gpu_idle_start_time is None:
                             game_gpu_idle_start_time = time.monotonic()
                         elif time.monotonic() - game_gpu_idle_start_time >= 5.0:
@@ -3749,33 +3716,33 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             game_gpu_idle_start_time = None
 
             if is_parsec_active:
-                current_status_reason = "🖥️ Parsec接続中 (画面点灯維持)"
+                app_state.current_status_reason = "🖥️ Parsec接続中 (画面点灯維持)"
             elif is_win_update_active:
-                current_status_reason = f"🔄 Windows Update 稼働中 ({', '.join(win_update_procs)})"
+                app_state.current_status_reason = f"🔄 Windows Update 稼働中 ({', '.join(win_update_procs)})"
             elif is_cpu_heavy:
-                current_status_reason = f"🏗️ CPU高負荷処理中 (CPU: {current_cpu_util:.1f}%)"
+                app_state.current_status_reason = f"🏗️ CPU高負荷処理中 (CPU: {current_cpu_util:.1f}%)"
             elif is_gpu_busy_with_python:
-                current_status_reason = f"🤖 AI利用中 (Python GPU: {gpu_util}%)"
+                app_state.current_status_reason = f"🤖 AI利用中 (Python GPU: {gpu_util}%)"
             elif is_audio_active and state == 2:
-                current_status_reason = "🎙️ 通話/音声ストリーム検知中 (スリープ保護)"
+                app_state.current_status_reason = "🎙️ 通話/音声ストリーム検知中 (スリープ保護)"
             elif speed >= high_net_limit:
-                current_status_reason = f"📡 ゲーム配信中 (高トラフィック: {speed:.1f} KB/s)"
+                app_state.current_status_reason = f"📡 ゲーム配信中 (高トラフィック: {speed:.1f} KB/s)"
             elif state == 2 and speed > normal_net_limit:
-                current_status_reason = f"🔄 パルス通信検知 ({speed:.1f} KB/s)"
+                app_state.current_status_reason = f"🔄 パルス通信検知 ({speed:.1f} KB/s)"
             elif state == 2:
                 if gpu_util >= game_gpu_threshold:
-                    current_status_reason = "🎮 ゲーム放置中 (スリープ待機)"
+                    app_state.current_status_reason = "🎮 ゲーム放置中 (スリープ待機)"
                 else:
-                    current_status_reason = "💤 放置中 (スリープ待機)"
+                    app_state.current_status_reason = "💤 放置中 (スリープ待機)"
             elif state == 1:
-                current_status_reason = "🔍 通信監視中 (低通信待機)"
+                app_state.current_status_reason = "🔍 通信監視中 (低通信待機)"
             else:
-                current_status_reason = "💻 通常稼働中"
+                app_state.current_status_reason = "💻 通常稼働中"
 
             # グローバルステータスの更新
-            current_state_num = state
-            current_idle_sec = idle_sec
-            current_net_speed = speed
+            app_state.current_state_num = state
+            app_state.current_idle_sec = idle_sec
+            app_state.current_net_speed = speed
             
             # 【共通の割り込み処理】長時間の無操作で強制モニターオフにする判定 (Parsec接続中は無効)
             force_off_limit = config.get("force_monitor_off_idle_seconds", 0)
@@ -3793,7 +3760,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             if state == 0:
                 # 【通常状態】
                 desktop_status = " (Parsec接続中)" if is_parsec_active else (" (サーバモード)" if is_server_active else "")
-                mode_status = f" | 予約: {force_power_mode.upper() if force_power_mode else 'なし'}"
+                mode_status = f" | 予約: {app_state.force_power_mode.upper() if app_state.force_power_mode else 'なし'}"
                 print(f"\r{get_timestamp()} [稼働中] 無操作時間: {idle_sec:.1f}/{limit_sec}秒{desktop_status} | 通信速度: {speed:.1f} KB/s{mode_status}  ", end="", flush=True)
                 
                 # ===== 【電源プロファイル昇格制御: 優先判定ピラミッドにより一元管理】 =====
@@ -3840,10 +3807,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             last_wakeup_time = time.time()
                             net_monitor.get_speed()
                             # ユーザーが明示的に操作したため、一時予約は解除する
-                            force_power_mode = None
+                            app_state.force_power_mode = None
                             extended_standby_limit = 0 # 復帰時は一時延長を解除
-                            with state_lock:
-                                telegram_extend_streak = 0
+                            with app_state.state_lock:
+                                app_state.telegram_extend_streak = 0
                             continue
                         else:
                             print(f"\n{get_timestamp()} [状態遷移] 復帰猶予中に操作ノイズ以外は検知されなかったため、モニターを消灯して消灯状態（State 2）へ移行します。")
@@ -3863,8 +3830,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         low_net_start_time = None
                         print(f"\n{get_timestamp()} [状態遷移] 操作を検知したため、通常監視に戻ります。")
                         extended_standby_limit = 0 # 復帰時は一時延長を解除
-                        with state_lock:
-                            telegram_extend_streak = 0
+                        with app_state.state_lock:
+                            app_state.telegram_extend_streak = 0
                         continue
                 
                 # ファイルダウンロード中であるかチェック
@@ -3877,8 +3844,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                 base_sp = net_monitor.get_baseline_speed()
                 dynamic_net_limit = net_monitor.get_dynamic_threshold(margin_kbs)
                 median_sp = net_monitor.get_median_speed()
-                current_net_baseline_speed = base_sp
-                current_net_dynamic_limit = dynamic_net_limit
+                app_state.current_net_baseline_speed = base_sp
+                app_state.current_net_dynamic_limit = dynamic_net_limit
                 
                 # 移動中央値(Median)が固定しきい値以下、または「ブラウザがファイルダウンロード中」の場合
                 if median_sp <= state1_net_limit or is_downloading:
@@ -3926,10 +3893,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     is_retrying = False # 操作復帰時にリトライフラグをクリア
                     retry_start_time = None
                     has_sent_10min_warning = False
-                    force_power_mode = None # 操作復帰時は手動予約をクリアする
+                    app_state.force_power_mode = None # 操作復帰時は手動予約をクリアする
                     extended_standby_limit = 0 # 復帰時は一時延長を解除
-                    with state_lock:
-                        telegram_extend_streak = 0
+                    with app_state.state_lock:
+                        app_state.telegram_extend_streak = 0
                     timed_port_first_active_time = None
                     timed_port_notified_expired = False
                     state2_mid_net_first_reset_time = None
@@ -3937,7 +3904,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     continue
 
                 # 2. スタンバイ判定のためのネットワーク監視、GPU監視、ゲームサーバー保護およびオーディオセッション監視
-                if standby_limit > 0:
+                if app_state.standby_limit > 0:
                     gs_cfg = config.get("game_server_protection", {})
                     gs_enabled = isinstance(gs_cfg, dict) and gs_cfg.get("enabled", False)
                     gs_port_input = gs_cfg.get("ports", gs_cfg.get("port", 8211)) if isinstance(gs_cfg, dict) else 8211
@@ -4090,30 +4057,30 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         
                         # 1. 低通信が5秒以上継続した場合に「省電力」へ切り替え
                         # ※ AI高パフォーマンス適用中(is_ai_plan_applied: 3分クールダウン中含む)は絶対に省電力へ落とさない！
-                        if allow_sleep and speed <= normal_net_limit and not is_ai_plan_applied:
+                        if allow_sleep and speed <= normal_net_limit and not app_state.is_ai_plan_applied:
                             low_dur = (time.monotonic() - low_net_standby_start_time) if low_net_standby_start_time else 0.0
-                            if low_dur >= 5.0 and not is_power_saver_applied:
+                            if low_dur >= 5.0 and not app_state.is_power_saver_applied:
                                 saver_guid = get_power_scheme_by_keyword("省電力")
                                 if saver_guid and set_power_scheme(saver_guid):
-                                    is_power_saver_applied = True
+                                    app_state.is_power_saver_applied = True
                                     background_net_continue_start_time = None
                                     print(f"\n{get_timestamp()} [電源プロファイル切替] 完全放置消灯 (5秒低通信継続) を検知したため、「省電力」プロファイルへ一時切り替えました。")
                         
                         # 2. 消灯放置中に通信が発生しバランスに戻った後、無操作のまま通信が N 秒(初期値60秒)継続した場合
                         # ➔ 「Windows Update/バックグラウンド通信等の自動化タスク」と判定し、再び「省電力」プロファイルへ自動移行！
-                        elif bg_saver_limit > 0 and (not is_audio_active) and (not is_gpu_busy_with_python) and (not is_ai_plan_applied) and speed > normal_net_limit:
+                        elif bg_saver_limit > 0 and (not is_audio_active) and (not is_gpu_busy_with_python) and (not app_state.is_ai_plan_applied) and speed > normal_net_limit:
                             if background_net_continue_start_time is None:
                                 background_net_continue_start_time = time.monotonic()
                             elif time.monotonic() - background_net_continue_start_time >= bg_saver_limit:
-                                if not is_power_saver_applied:
+                                if not app_state.is_power_saver_applied:
                                     saver_guid = get_power_scheme_by_keyword("省電力")
                                     if saver_guid and set_power_scheme(saver_guid):
-                                        is_power_saver_applied = True
+                                        app_state.is_power_saver_applied = True
                                         print(f"\n{get_timestamp()} [電源プロファイル最適化] 自動化タスク (バックグラウンド通信 {int(bg_saver_limit)}秒継続) を検知したため、「省電力」プロファイルへ自動移行しました。")
                         else:
                             background_net_continue_start_time = None
 
-                        if not allow_sleep and not is_ai_plan_applied:
+                        if not allow_sleep and not app_state.is_ai_plan_applied:
                             restore_original_power_scheme()
                     
                     # 【リretry中の10分継続警告チェック】
@@ -4133,24 +4100,24 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         
                         elapsed_low_net_standby = time.monotonic() - low_net_standby_start_time
                         state_label = "🎮 ゲーム放置中" if gpu_util >= game_gpu_threshold else "💤 放置中"
-                        rem_sec_st = max(0, int(standby_limit - elapsed_low_net_standby))
+                        rem_sec_st = max(0, int(app_state.standby_limit - elapsed_low_net_standby))
                         rem_st_str = f"{rem_sec_st // 60}分{rem_sec_st % 60}秒" if rem_sec_st >= 60 else f"{rem_sec_st}秒"
                         print(f"\r{get_timestamp()} [消灯中] {state_label} (💤 スリープまで残り {rem_st_str}) | 通信: {median_sp:.1f} KB/s | GPU: {gpu_util}%  ", end="", flush=True)
                         
                         # スリープ状態での終了時、予約ログを出力
-                        if force_power_mode:
-                            print(f" (予約適用: {force_power_mode.upper()})", end="", flush=True)
+                        if app_state.force_power_mode:
+                            print(f" (予約適用: {app_state.force_power_mode.upper()})", end="", flush=True)
                         
                         # スリープ監視時間経過でシステムをサスペンド/ハイバネート
-                        if elapsed_low_net_standby >= standby_limit:
+                        if elapsed_low_net_standby >= app_state.standby_limit:
                             # スリープか休止状態かの最終決定
-                            if force_power_mode == "hibernate":
+                            if app_state.force_power_mode == "hibernate":
                                 use_hibernate = True
                                 mode_desc = "手動予約「休止状態 (ハイバネート)」"
-                            elif force_power_mode == "sleep":
+                            elif app_state.force_power_mode == "sleep":
                                 use_hibernate = False
                                 mode_desc = "手動予約「スタンバイ (スリープ)」"
-                            elif is_lightning_forecast_risk:
+                            elif app_state.is_lightning_forecast_risk:
                                 use_hibernate = True
                                 fc_hours = config.get("lightning_protection", {}).get("forecast_protection", {}).get("lookahead_hours", 3)
                                 mode_desc = f"雷予報連動 (直近{fc_hours}時間内) により、「休止状態（自動昇格）」"
@@ -4176,10 +4143,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 # スリープ決定時点の電源プロファイル（プラン）表記
                                 p_cfg_det = config.get("power_plan_control", {})
                                 if p_cfg_det.get("enabled", False):
-                                    if is_power_saver_applied:
+                                    if app_state.is_power_saver_applied:
                                         plan_det_str = "🍃 省電力 (一時自動切替中)"
                                     else:
-                                        orig_name = original_power_plan_name or "通常プラン"
+                                        orig_name = app_state.original_power_plan_name or "通常プラン"
                                         plan_det_str = f"⚡ {orig_name} (通常運用中)"
                                 else:
                                     _, det_act_name = get_active_power_scheme()
@@ -4187,7 +4154,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
                                 # オートハイバネート・雷警戒有効時のみ、今後の CAPE 予報リストをメッセージに付与する
                                 cape_12h_part = ""
-                                if is_lightning_forecast_risk or globals().get("lightning_alert_active", False):
+                                if app_state.is_lightning_forecast_risk or app_state.lightning_alert_active:
                                     try:
                                         res_w = check_lightning_alert(lightning_cfg, lookahead_hours=fc_hours)
                                         h_capes_12 = res_w[8] if len(res_w) >= 9 else []
@@ -4218,19 +4185,19 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
                                 status_details_msg = (
                                     f"📊 **[決定時のステータス]**\n"
-                                    f"·判定: `{current_status_reason}`\n"
+                                    f"·判定: `{app_state.current_status_reason}`\n"
                                     f"·電源プラン: `{plan_det_str}`\n"
                                     f"·通信速度: 中央値 {median_sp:.1f} KB/s (最高: {max_sp:.1f} KB/s)\n"
                                     f"·動的通信上限: `{dyn_limit_str}`\n"
                                     f"·ゲームサーバ保護: `{gs_det_str}`\n"
                                     f"·GPU使用率: {gpu_util} %\n"
-                                    f"·電源予約: `{force_power_mode.upper() if force_power_mode else 'なし'}`"
+                                    f"·電源予約: `{app_state.force_power_mode.upper() if app_state.force_power_mode else 'なし'}`"
                                 )
 
                                 weather_clear_msg = cape_12h_part
 
-                                with state_lock:
-                                    _next_ext_min = calculate_telegram_extend_seconds(telegram_extend_streak + 1) // 60
+                                with app_state.state_lock:
+                                    _next_ext_min = calculate_telegram_extend_seconds(app_state.telegram_extend_streak + 1) // 60
                                 send_notifications(
                                     config,
                                     f"🔔 **[{pc_name}] まもなく {mode_name} に移行します。**\n"
@@ -4245,8 +4212,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 monitor_off_input_time_before = get_last_input_time_raw()
                                 
                                 # グローバル割り込み受付フラグの初期化
-                                is_sleep_pending = True
-                                telegram_extend_request = False
+                                app_state.is_sleep_pending = True
+                                app_state.telegram_extend_request = False
                                 protect_recheck_last = 0.0
                                 protect_recheck_first = True
                                 protect_detail = ""
@@ -4260,7 +4227,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         break
                                     
                                     # 2. Telegramからの「なんでも1文字入力」によるスリープ延長割り込み検知
-                                    if telegram_extend_request:
+                                    if app_state.telegram_extend_request:
                                         canceled = True
                                         cancel_reason = "telegram"
                                         break
@@ -4316,14 +4283,14 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     time.sleep(0.5) # 0.5秒おきに操作チェック
                                 
                                 # 警告期間終了
-                                is_sleep_pending = False
+                                app_state.is_sleep_pending = False
                                 
                                 if canceled:
                                     if cancel_reason == "telegram":
                                         # Telegramによる延長：画面は暗いまま、連続延長回数に応じて 10分→15分→20分... と段階延長する！
-                                        with state_lock:
-                                            _cur_streak = max(1, telegram_extend_streak)
-                                            telegram_extend_request = False
+                                        with app_state.state_lock:
+                                            _cur_streak = max(1, app_state.telegram_extend_streak)
+                                            app_state.telegram_extend_request = False
                                         extended_standby_limit = calculate_telegram_extend_seconds(_cur_streak)
                                         _ext_min = extended_standby_limit // 60
                                         print(f"\n{get_timestamp()} [延長] Telegramからの割り込みを受信したため、スリープを{_ext_min}分間延長します（連続{_cur_streak}回目）。モニター消灯状態は維持されます。")
@@ -4352,10 +4319,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         is_retrying = False
                                         retry_start_time = None
                                         has_sent_10min_warning = False
-                                        force_power_mode = None
+                                        app_state.force_power_mode = None
                                         extended_standby_limit = 0
-                                        with state_lock:
-                                            telegram_extend_streak = 0
+                                        with app_state.state_lock:
+                                            app_state.telegram_extend_streak = 0
                                         continue
                                     else:
                                         # 物理デバイス操作によるキャンセル：通常画面に復帰
@@ -4371,10 +4338,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         is_retrying = False
                                         retry_start_time = None
                                         has_sent_10min_warning = False
-                                        force_power_mode = None # 一時予約を解除
+                                        app_state.force_power_mode = None # 一時予約を解除
                                         extended_standby_limit = 0
-                                        with state_lock:
-                                            telegram_extend_streak = 0
+                                        with app_state.state_lock:
+                                            app_state.telegram_extend_streak = 0
                                         continue
                             
                             print(f"{get_timestamp()} [実行] システムを {mode_name} にします。")
@@ -4413,12 +4380,12 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     has_sent_10min_warning = False
                                     
                                 is_retrying = True # リトライフラグをON
-                                low_net_standby_start_time = time.monotonic() - (standby_limit - 30)
+                                low_net_standby_start_time = time.monotonic() - (app_state.standby_limit - 30)
                             else:
                                 # 15秒以上経って戻ってきた ➔ 本物のスリープ成功＆正常復帰！
                                 # スリープ/休止が実行されたため、連続延長カウントも必ずリセットする
-                                with state_lock:
-                                    telegram_extend_streak = 0
+                                with app_state.state_lock:
+                                    app_state.telegram_extend_streak = 0
                                 # ※復帰直後は「通信監視状態（State 1）」から開始し、指定秒数監視後に分岐させる
                                 print(f"\n{get_timestamp()} [情報] スリープから復帰しました。通信監視状態（State 1）から再開します。")
                                 turn_on_monitor() # プログラムの意思で点灯させるため維持
@@ -4459,7 +4426,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 low_net_standby_start_time = None
                                 
                                 # 復帰成功時に手動予約を自動クリア
-                                force_power_mode = None
+                                app_state.force_power_mode = None
                     else:
                         # 通信量上昇、GPU高負荷、ダウンロード中、またはスリープ禁止時間帯によるリセット
                         if low_net_standby_start_time is not None:
@@ -4505,8 +4472,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
         except Exception as e:
             # 例外で監視そのものが終了しないよう、一時状態をリセットしてループを継続する
             print(f"\n{get_timestamp()} [重大エラー] 予期せぬ例外が発生しました。監視ループを継続します: {e}")
-            is_sleep_pending = False
-            telegram_extend_request = False
+            app_state.is_sleep_pending = False
+            app_state.telegram_extend_request = False
             # 念のため電源プランだけは元のプランへ復元する（モニター状態は状態遷移側に委ねる）
             restore_original_power_scheme()
             time.sleep(3.0)
