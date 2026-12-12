@@ -271,7 +271,7 @@ class TestReverseGeocode(DualSleeperTestCase):
 
 class TestWeatherReport(DualSleeperTestCase):
     def test_report_includes_thunder_details(self):
-        self.ds.check_lightning_alert = lambda cfg, lookahead_hours=3: (
+        self.ds.ds_notify.check_lightning_alert = lambda cfg, lookahead_hours=3: (
             False, "sunny", "loc", True,
             "⚡️ 今後3時間以内に落雷警戒 (最大CAPE 2600 J/kg)",
             "`15:00` 頃に解除となる見込みです。", 120.0, 2600.0,
@@ -709,8 +709,8 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.ds.state.telegram_extend_request = False
         sent = []
         answered = []
-        self.ds.send_telegram_notification = lambda tok, cid, msg, reply_markup=None: sent.append(msg)
-        self.ds.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
+        self.ds.ds_notify.send_telegram_notification = lambda tok, cid, msg, reply_markup=None: sent.append(msg)
+        self.ds.ds_notify.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
 
         cb = {"id": "cb1", "data": "extend_sleep", "message": {"chat": {"id": 12345}}}
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", cb)
@@ -723,7 +723,7 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.ds.state.is_sleep_pending = True
         self.ds.state.telegram_extend_request = False
         answered = []
-        self.ds.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
+        self.ds.ds_notify.answer_telegram_callback_query = lambda tok, qid, text="": answered.append((qid, text))
 
         # 別チャットからは無視
         self.ds._handle_telegram_callback_query("tok", "12345", "MYPC", {"id": "cb_bad", "data": "extend_sleep", "message": {"chat": {"id": 99999}}})
@@ -748,8 +748,8 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.ds.state.is_sleep_pending = True
         self.ds.state.telegram_extend_request = False
         self.ds.state.telegram_extend_streak = 0
-        self.ds.send_telegram_notification = lambda *a, **kw: None
-        self.ds.answer_telegram_callback_query = lambda *a, **kw: None
+        self.ds.ds_notify.send_telegram_notification = lambda *a, **kw: None
+        self.ds.ds_notify.answer_telegram_callback_query = lambda *a, **kw: None
 
         cb = {"id": "cb1", "data": "extend_sleep", "message": {"chat": {"id": 12345}}}
         # 同じ予告中に2回押されても streak は 1 のまま
