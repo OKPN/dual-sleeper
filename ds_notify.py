@@ -21,8 +21,8 @@ from ds_power import get_active_power_scheme
 from ds_config import get_server_mode_type
 from ds_state import app_state, get_timestamp, _warn_throttled
 
-def calculate_telegram_extend_seconds(streak_count, base_sec=600, step_sec=300, max_sec=3600):
-    """State 2 連続延長回数に応じたスリープ延長秒数を返す (10分, 15分, 20分... 最大60分)。"""
+def calculate_telegram_extend_seconds(streak_count, base_sec=600, step_sec=300, max_sec=1800):
+    """State 2 連続延長回数に応じたスリープ延長秒数を返す (10分, 15分, 20分... 最大30分)。"""
     n = max(1, int(streak_count))
     sec = int(base_sec) + (n - 1) * int(step_sec)
     if max_sec > 0:

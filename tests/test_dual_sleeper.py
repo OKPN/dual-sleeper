@@ -740,7 +740,8 @@ class TestTelegramInlineButtons(DualSleeperTestCase):
         self.assertEqual(self.ds.calculate_telegram_extend_seconds(1), 600)
         self.assertEqual(self.ds.calculate_telegram_extend_seconds(2), 900)
         self.assertEqual(self.ds.calculate_telegram_extend_seconds(3), 1200)
-        self.assertEqual(self.ds.calculate_telegram_extend_seconds(20), 3600)
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(5), 1800)
+        self.assertEqual(self.ds.calculate_telegram_extend_seconds(20), 1800)
 
         markup_15 = self.ds.build_sleep_pending_reply_markup("", extend_minutes=15)
         self.assertIn("15分", markup_15["inline_keyboard"][0][0]["text"])
