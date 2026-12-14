@@ -140,18 +140,19 @@ def send_windows_desktop_notification(title: str, message: str):
         print(f"\n{get_timestamp()} [警告] Windowsデスクトップ通知の送信に失敗しました: {e}")
 
 
-def send_notifications(config, message, is_weather_alert=False, weather_title=None, telegram_reply_markup=None):
+def send_notifications(config, message, is_weather_alert=False, weather_title=None, telegram_reply_markup=None, telegram_message=None):
     """設定されているすべての通知サービス（Discord, Telegram, Windowsデスクトップ通知）にメッセージを送信します。"""
     # Discord
     webhook_url = config.get("discord_webhook_url", "")
     if webhook_url:
         send_discord_notification(webhook_url, message)
         
-    # Telegram
+    # Telegram (telegram_message が明示された場合はボタンと重複する生URL等を省いた文面を送れる)
     bot_token = config.get("telegram_bot_token", "")
     chat_id = config.get("telegram_chat_id", "")
     if bot_token and chat_id:
-        send_telegram_notification(bot_token, chat_id, message, reply_markup=telegram_reply_markup)
+        tg_body = telegram_message if telegram_message is not None else message
+        send_telegram_notification(bot_token, chat_id, tg_body, reply_markup=telegram_reply_markup)
 
     # Windows デスクトップトースト通知 (desktop_notification: "weather_only", "all", "off")
     desktop_setting = config.get("desktop_notification", "weather_only")

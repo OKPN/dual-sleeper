@@ -847,5 +847,34 @@ class TestState2NetworkFilter(DualSleeperTestCase):
         self.assertFalse(r3["mid_net_expired"])
 
 
+class TestSendNotificationsTelegramOverride(unittest.TestCase):
+    def test_telegram_message_overrides_only_telegram(self):
+        import ds_notify
+        discord_msgs = []
+        tg_msgs = []
+        orig_d = ds_notify.send_discord_notification
+        orig_t = ds_notify.send_telegram_notification
+        self.addCleanup(setattr, ds_notify, "send_discord_notification", orig_d)
+        self.addCleanup(setattr, ds_notify, "send_telegram_notification", orig_t)
+
+        ds_notify.send_discord_notification = lambda url, msg: discord_msgs.append(msg)
+        ds_notify.send_telegram_notification = lambda tok, cid, msg, reply_markup=None: tg_msgs.append((msg, reply_markup))
+
+        cfg = {
+            "discord_webhook_url": "https://discord.example/hook",
+            "telegram_bot_token": "tok",
+            "telegram_chat_id": "123",
+            "desktop_notification": "off",
+        }
+        ds_notify.send_notifications(
+            cfg,
+            "full message with URL",
+            telegram_reply_markup={"inline_keyboard": []},
+            telegram_message="slim telegram message",
+        )
+        self.assertEqual(discord_msgs, ["full message with URL"])
+        self.assertEqual(tg_msgs, [("slim telegram message", {"inline_keyboard": []})])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

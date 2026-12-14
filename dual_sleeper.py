@@ -1518,18 +1518,6 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 wol_msg_part = ""
                                 if wol_link_url:
                                     wol_msg_part = f"\n\n🔗 **[Wake on LAN 遠隔起動リンク]**\nPCを起こしたくなった場合は以下をタップ:\n{wol_link_url}"
-                                    
-                                # スリープ決定時点の電源プロファイル（プラン）表記
-                                p_cfg_det = config.get("power_plan_control", {})
-                                if p_cfg_det.get("enabled", False):
-                                    if app_state.is_power_saver_applied:
-                                        plan_det_str = "🍃 省電力 (一時自動切替中)"
-                                    else:
-                                        orig_name = app_state.original_power_plan_name or "通常プラン"
-                                        plan_det_str = f"⚡ {orig_name} (通常運用中)"
-                                else:
-                                    _, det_act_name = get_active_power_scheme()
-                                    plan_det_str = f"⚡ {det_act_name or '通常プラン'} (自動切替: オフ)"
 
                                 # オートハイバネート・雷警戒有効時のみ、今後の CAPE 予報リストをメッセージに付与する
                                 cape_12h_part = ""
@@ -1547,43 +1535,29 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     except Exception:
                                         pass
 
-                                # スリープ決定時点のState 2詳細ステータス文字列を作成
-                                margin_kbs = float(config.get("dynamic_network_margin_kbs", config.get("network_limit_kbs", 30.0)))
-                                base_sp = net_monitor.get_baseline_speed()
-                                dyn_limit = net_monitor.get_dynamic_threshold(margin_kbs)
-                                dyn_limit_str = f"{dyn_limit:.1f} KB/s (ベース {base_sp:.1f} + マージン {margin_kbs:.1f} KB/s)"
-
-                                gs_cfg_det = config.get("game_server_protection", {})
-                                gs_en_det = isinstance(gs_cfg_det, dict) and gs_cfg_det.get("enabled", False)
-                                gs_port_det_in = gs_cfg_det.get("ports", gs_cfg_det.get("port", 8211)) if isinstance(gs_cfg_det, dict) else 8211
-                                if gs_en_det:
-                                    has_p_det, p_c_det, p_s_det = check_game_server_port(gs_port_det_in)
-                                    gs_det_str = f"🎮 接続あり ({p_c_det}名 / ポート: {p_s_det})" if has_p_det else f"💤 接続なし (ポート: {p_s_det})"
-                                else:
-                                    gs_det_str = "オフ"
-
-                                status_details_msg = (
-                                    f"📊 **[決定時のステータス]**\n"
-                                    f"·判定: `{app_state.current_status_reason}`\n"
-                                    f"·電源プラン: `{plan_det_str}`\n"
-                                    f"·通信速度: 中央値 {median_sp:.1f} KB/s (最高: {max_sp:.1f} KB/s)\n"
-                                    f"·動的通信上限: `{dyn_limit_str}`\n"
-                                    f"·ゲームサーバ保護: `{gs_det_str}`\n"
-                                    f"·GPU使用率: {gpu_util} %\n"
-                                    f"·電源予約: `{app_state.force_power_mode.upper() if app_state.force_power_mode else 'なし'}`"
-                                )
+                                status_lines = [
+                                    f"·通信速度: 中央値 {median_sp:.1f} KB/s (最高: {max_sp:.1f} KB/s)",
+                                    f"·GPU使用率: {gpu_util} %",
+                                ]
+                                if app_state.force_power_mode:
+                                    status_lines.append(f"·電源予約: `{app_state.force_power_mode.upper()}`")
+                                status_details_msg = "\n".join(status_lines)
 
                                 weather_clear_msg = cape_12h_part
 
                                 with app_state.state_lock:
                                     _next_ext_min = calculate_telegram_extend_seconds(app_state.telegram_extend_streak + 1) // 60
-                                send_notifications(
-                                    config,
+                                base_pending_msg = (
                                     f"🔔 **[{pc_name}] まもなく {mode_name} に移行します。**\n"
                                     f"({mode_desc})\n\n"
                                     f"{status_details_msg}{weather_clear_msg}\n\n"
-                                    f"{pending_sec}秒以内に下の「延長」ボタンをタップ（または何か文字・数字を送信）すると、移行を一時的に{_next_ext_min}分間延長（モニター消灯状態維持）します。{wol_msg_part}",
-                                    telegram_reply_markup=build_sleep_pending_reply_markup(wol_link_url, extend_minutes=_next_ext_min)
+                                    f"{pending_sec}秒以内に下のボタン（または返信）で {_next_ext_min}分間延長できます。"
+                                )
+                                send_notifications(
+                                    config,
+                                    f"{base_pending_msg}{wol_msg_part}",
+                                    telegram_reply_markup=build_sleep_pending_reply_markup(wol_link_url, extend_minutes=_next_ext_min),
+                                    telegram_message=base_pending_msg,
                                 )
                                 
                                 # 猶予期間中の割り込み（操作検知）の監視
