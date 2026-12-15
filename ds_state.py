@@ -30,6 +30,8 @@ class AppState:
         self.current_net_speed = 0.0
         self.current_net_median_speed = 0.0
         self.current_net_max_speed = 0.0
+        self.current_net_max_age_sec = None  # 直近窓内の最高速度サンプルの経過秒
+        self.current_net_window_sec = 300.0  # 中央値・最高の集計窓 (直近5分)
         self.current_net_baseline_speed = 0.0
         self.current_net_dynamic_limit = 20.0
         self.current_low_net_sec = 0.0

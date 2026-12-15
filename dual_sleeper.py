@@ -78,6 +78,8 @@ from ds_monitors import (
     check_windows_update_active,
     evaluate_state2_network_filter,
     NetworkMonitor,
+    SpeedWindow,
+    format_speed_age,
 )
 import ds_config
 from ds_config import (
@@ -140,7 +142,8 @@ _STATE_VAR_NAMES = frozenset({
     "is_power_saver_applied", "is_ultimate_plan_applied", "is_ai_plan_applied",
     "is_cpu_plan_applied", "force_power_mode", "current_state_num",
     "current_idle_sec", "current_net_speed", "current_net_median_speed",
-    "current_net_max_speed", "current_net_baseline_speed",
+    "current_net_max_speed", "current_net_max_age_sec", "current_net_window_sec",
+    "current_net_baseline_speed",
     "current_net_dynamic_limit", "current_low_net_sec", "current_gpu_util",
     "current_media_force_until", "current_status_reason", "telegram_offset",
     "is_sleep_pending", "telegram_extend_request", "telegram_extend_streak",
@@ -444,8 +447,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     
     app_state.standby_limit = config.get("standby_after_monitor_off_seconds", 300)
     
-    # 通信監視区間・消灯区間の速度統計（中央値・最高計算用）
-    interval_speeds = []
+    # 通信監視区間・消灯区間の速度統計（直近5分の中央値・最高計算用）
+    interval_speeds = SpeedWindow(window_sec=300.0)
     
     # リトライ制御用変数
     is_retrying = False # スリープ失敗時のリretry中フラグ
@@ -927,11 +930,12 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
             effective_active_time = max(physical_active_time, last_wakeup_time, last_controller_input_time)
             idle_sec = current_time - effective_active_time
             
-            # 現在の低通信継続時間の計算および State 内での継続的な通信速度統計（中央値・最高）の集計
+            # 現在の低通信継続時間の計算および直近5分の通信速度統計（中央値・最高）の集計
+            max_age_sec = None
             if state in (1, 2) and ((state == 1 and low_net_start_time is not None) or (state == 2 and low_net_standby_start_time is not None)):
-                interval_speeds.append(speed)
-                median_sp = calculate_median(interval_speeds)
-                max_sp = max(interval_speeds) if interval_speeds else speed
+                _now_mono = time.monotonic()
+                interval_speeds.add(_now_mono, speed)
+                median_sp, max_sp, max_age_sec = interval_speeds.stats(_now_mono)
                 
                 if state == 1:
                     app_state.current_low_net_sec = time.monotonic() - low_net_start_time
@@ -944,6 +948,8 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
 
             app_state.current_net_median_speed = median_sp
             app_state.current_net_max_speed = max_sp
+            app_state.current_net_max_age_sec = max_age_sec
+            app_state.current_net_window_sec = interval_speeds.window_sec
 
             # GPUステータスおよびWASAPIオーディオセッション測定
             gpu_limit = config.get("gpu_limit_percent", 0)
@@ -1536,7 +1542,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         pass
 
                                 status_lines = [
-                                    f"·通信速度: 中央値 {median_sp:.1f} KB/s (最高: {max_sp:.1f} KB/s)",
+                                    f"·通信速度(直近{int(interval_speeds.window_sec // 60)}分): 中央値 {median_sp:.1f} KB/s (最高: {max_sp:.1f} KB/s、{format_speed_age(max_age_sec)})",
                                     f"·GPU使用率: {gpu_util} %",
                                 ]
                                 if app_state.force_power_mode:

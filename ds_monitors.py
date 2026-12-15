@@ -3,6 +3,7 @@
 
 dual_sleeper.py から逐語移動したモジュール。
 """
+import collections
 import ctypes
 import os
 import psutil
@@ -857,6 +858,54 @@ def evaluate_state2_network_filter(
         "mid_net_expired": False,
         "high_traffic_override": False,
     }
+
+
+def format_speed_age(age_sec):
+    """最高速度サンプルの経過秒を「約N秒前 / 約N分前」表記にする。"""
+    if age_sec is None:
+        return "時刻不明"
+    age = max(0, int(round(age_sec)))
+    if age < 60:
+        return f"約{age}秒前"
+    return f"約{age // 60}分前"
+
+
+class SpeedWindow:
+    """直近 window_sec 秒だけを保持する通信速度サンプルの窓。
+
+    以前は State 入場からの全サンプルで中央値・最高を出していたため、
+    延長や保護で State 2 が長引くほど「最高」が何十分も前の値になり、
+    表示の有用度が落ちていた。窓を直近5分に限ることで、中央値・最高とも
+    「最近の通信」を表すようにする。最高サンプルの経過秒も返す。
+    """
+
+    def __init__(self, window_sec=300.0):
+        self.window_sec = float(window_sec)
+        self.samples = collections.deque()  # (monotonic時刻, KB/s)
+
+    def clear(self):
+        self.samples.clear()
+
+    def _prune(self, now):
+        cutoff = now - self.window_sec
+        while self.samples and self.samples[0][0] < cutoff:
+            self.samples.popleft()
+
+    def add(self, now, speed):
+        self.samples.append((float(now), float(speed)))
+        self._prune(now)
+
+    def stats(self, now):
+        """(中央値, 最高, 最高サンプルの経過秒) を返す。サンプル無しは (0, 0, None)。"""
+        self._prune(now)
+        if not self.samples:
+            return 0.0, 0.0, None
+        speeds = sorted(sp for _, sp in self.samples)
+        n = len(speeds)
+        mid = n // 2
+        median = speeds[mid] if n % 2 == 1 else (speeds[mid - 1] + speeds[mid]) / 2.0
+        max_time, max_speed = max(self.samples, key=lambda item: item[1])
+        return median, max_speed, max(0.0, float(now) - max_time)
 
 
 class NetworkMonitor:

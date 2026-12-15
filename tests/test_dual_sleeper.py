@@ -326,6 +326,25 @@ class TestNetworkMonitor(DualSleeperTestCase):
         mon.speed_history = [10.0, 12.0, 100.0, 11.0]
         self.assertEqual(mon.get_median_speed(), 12.0)
 
+    def test_speed_window_only_keeps_recent_samples(self):
+        win = self.ds.SpeedWindow(window_sec=300.0)
+        win.add(0.0, 900.0)      # 5分より前のスパイクは窓から落ちる
+        win.add(290.0, 10.0)
+        win.add(295.0, 20.0)
+        win.add(301.0, 30.0)
+        median, max_sp, max_age = win.stats(301.0)
+        self.assertEqual(median, 20.0)
+        self.assertEqual(max_sp, 30.0)
+        self.assertEqual(max_age, 0.0)
+        # 窓内の最高が古い場合は経過秒が返る
+        median, max_sp, max_age = win.stats(400.0)
+        self.assertEqual(max_sp, 30.0)
+        self.assertEqual(max_age, 99.0)
+        self.assertEqual(self.ds.format_speed_age(99.0), "約1分前")
+        self.assertEqual(self.ds.format_speed_age(30.0), "約30秒前")
+        # 全サンプルが窓外なら空
+        self.assertEqual(win.stats(1000.0), (0.0, 0.0, None))
+
 
 @unittest.skipUnless(os.name == "nt", "WASAPI は Windows 実機でのみ確認する")
 class TestAudioSessionWindows(unittest.TestCase):
