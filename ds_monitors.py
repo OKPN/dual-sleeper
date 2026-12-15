@@ -860,6 +860,32 @@ def evaluate_state2_network_filter(
     }
 
 
+def speed_window_seconds_from_standby(standby_sec):
+    """通信速度の集計窓を standby_after_monitor_off_seconds に連動させる。
+
+    休止決定の判断区間そのものを窓にするのが筋だが、極端な設定でも
+    中央値がブレたり最高が古くなりすぎたりしないよう 1〜30分に収める。
+    無効値 (0 以下・非数値) は既定の5分。
+    """
+    try:
+        sec = float(standby_sec)
+    except (TypeError, ValueError):
+        return 300.0
+    if sec <= 0:
+        return 300.0
+    return min(1800.0, max(60.0, sec))
+
+
+def format_window_label(window_sec):
+    """集計窓の長さを「5分」「1分30秒」「45秒」表記にする。"""
+    sec = max(0, int(round(float(window_sec))))
+    if sec < 60:
+        return f"{sec}秒"
+    if sec % 60 == 0:
+        return f"{sec // 60}分"
+    return f"{sec // 60}分{sec % 60}秒"
+
+
 def format_speed_age(age_sec):
     """最高速度サンプルの経過秒を「約N秒前 / 約N分前」表記にする。"""
     if age_sec is None:
@@ -875,8 +901,8 @@ class SpeedWindow:
 
     以前は State 入場からの全サンプルで中央値・最高を出していたため、
     延長や保護で State 2 が長引くほど「最高」が何十分も前の値になり、
-    表示の有用度が落ちていた。窓を直近5分に限ることで、中央値・最高とも
-    「最近の通信」を表すようにする。最高サンプルの経過秒も返す。
+    表示の有用度が落ちていた。窓は standby 設定 (既定5分) に連動させ、
+    中央値・最高とも「最近の通信」を表すようにする。最高サンプルの経過秒も返す。
     """
 
     def __init__(self, window_sec=300.0):

@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 
 from ds_config import get_computer_name, load_config, parse_location, parse_location_info, save_config
-from ds_monitors import check_game_server_port, check_wsl_gpu_active, check_wsl_ssh_active, format_speed_age
+from ds_monitors import check_game_server_port, check_wsl_gpu_active, check_wsl_ssh_active, format_speed_age, format_window_label
 from ds_power import get_active_power_scheme
 from ds_config import get_server_mode_type
 from ds_state import app_state, get_timestamp, _warn_throttled
@@ -779,7 +779,7 @@ def telegram_worker(bot_token, chat_id, pc_name):
                         
                         # 通信速度テキスト（中央値・最高表示）
                         if app_state.current_state_num in (1, 2) and app_state.current_low_net_sec > 0:
-                            net_str = f"直近{int(app_state.current_net_window_sec // 60)}分 中央値 {app_state.current_net_median_speed:.1f} KB/s (最高: {app_state.current_net_max_speed:.1f} KB/s、{format_speed_age(app_state.current_net_max_age_sec)})"
+                            net_str = f"直近{format_window_label(app_state.current_net_window_sec)} 中央値 {app_state.current_net_median_speed:.1f} KB/s (最高: {app_state.current_net_max_speed:.1f} KB/s、{format_speed_age(app_state.current_net_max_age_sec)})"
                         else:
                             net_str = f"{app_state.current_net_speed:.1f} KB/s (瞬間値)"
                         

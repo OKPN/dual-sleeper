@@ -345,6 +345,19 @@ class TestNetworkMonitor(DualSleeperTestCase):
         # 全サンプルが窓外なら空
         self.assertEqual(win.stats(1000.0), (0.0, 0.0, None))
 
+    def test_speed_window_seconds_follows_standby_setting(self):
+        f = self.ds.speed_window_seconds_from_standby
+        self.assertEqual(f(300), 300.0)
+        self.assertEqual(f(600), 600.0)
+        self.assertEqual(f(30), 60.0)      # 下限1分
+        self.assertEqual(f(7200), 1800.0)  # 上限30分
+        self.assertEqual(f(0), 300.0)      # 無効値は既定5分
+        self.assertEqual(f(None), 300.0)
+        self.assertEqual(f("abc"), 300.0)
+        self.assertEqual(self.ds.format_window_label(300), "5分")
+        self.assertEqual(self.ds.format_window_label(90), "1分30秒")
+        self.assertEqual(self.ds.format_window_label(45), "45秒")
+
 
 @unittest.skipUnless(os.name == "nt", "WASAPI は Windows 実機でのみ確認する")
 class TestAudioSessionWindows(unittest.TestCase):
