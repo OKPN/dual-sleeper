@@ -908,5 +908,60 @@ class TestSendNotificationsTelegramOverride(unittest.TestCase):
         self.assertEqual(tg_msgs, [("slim telegram message", {"inline_keyboard": []})])
 
 
+class TestNvidiaPmonAndGpuStatus(unittest.TestCase):
+    REAL_PMON = (
+        "# gpu         pid   type     fb   ccpm     sm    mem    enc    dec    jpg    ofa    command \n"
+        "# Idx           #    C/G     MB     MB      %      %      %      %      %      %    name \n"
+        "    0       25516   C+G      0      0      -      -      -      -      -      -    Antigravity.exe\n"
+        "    0       28940     C      0      0     49      0      -      -      -      -    python.exe     \n"
+    )
+
+    def test_parse_nvidia_pmon_output(self):
+        import ds_monitors
+        parsed = ds_monitors._parse_nvidia_pmon_output(self.REAL_PMON)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0], (25516, "C+G", 0, "antigravity.exe"))
+        self.assertEqual(parsed[1], (28940, "C", 49, "python.exe"))
+        self.assertEqual(ds_monitors._parse_nvidia_pmon_output(""), [])
+
+    def test_get_gpu_status_detects_wddm_small_rss_via_pmon(self):
+        import ds_monitors
+        orig_co = ds_monitors.subprocess.check_output
+        orig_pmon = ds_monitors._query_nvidia_pmon_output
+        orig_iter = ds_monitors.psutil.process_iter
+        self.addCleanup(setattr, ds_monitors.subprocess, "check_output", orig_co)
+        self.addCleanup(setattr, ds_monitors, "_query_nvidia_pmon_output", orig_pmon)
+        self.addCleanup(setattr, ds_monitors.psutil, "process_iter", orig_iter)
+
+        def fake_co(cmd, *a, **kw):
+            s = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+            if "utilization.gpu" in s:
+                return b"100\n"
+            return b"C:\\Python\\python.exe, [N/A]\n"
+
+        mem_cls = namedtuple("MemInfo", ["rss", "vms"])
+        class FakeProc:
+            def __init__(self, name, rss_mb, vms_mb):
+                self.info = {"name": name, "memory_info": mem_cls(rss_mb * 1024 * 1024, vms_mb * 1024 * 1024)}
+
+        ds_monitors.subprocess.check_output = fake_co
+        ds_monitors._query_nvidia_pmon_output = lambda: self.REAL_PMON
+        ds_monitors.psutil.process_iter = lambda attrs=None: [FakeProc("python.exe", 800, 1200)]
+
+        util, active = ds_monitors.get_gpu_status(["python.exe"], min_vram_mb=4000)
+        self.assertEqual(util, 100)
+        self.assertTrue(active)
+
+        # アイドル状態 (pmon sm=0 かつ rss=300MB, vms=500MB) は保護しない
+        ds_monitors._query_nvidia_pmon_output = lambda: (
+            "# gpu pid type sm command\n"
+            "# Idx # C/G % name\n"
+            "0 28940 C - python.exe\n"
+        )
+        ds_monitors.psutil.process_iter = lambda attrs=None: [FakeProc("python.exe", 300, 500)]
+        util2, active2 = ds_monitors.get_gpu_status(["python.exe"], min_vram_mb=4000)
+        self.assertFalse(active2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

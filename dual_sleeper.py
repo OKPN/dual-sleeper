@@ -423,6 +423,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
     low_net_standby_start_time = None
     high_net_continue_start_time = None
     background_net_continue_start_time = None
+    last_power_plan_restore_time = 0.0
     game_gpu_idle_start_time = None
     ai_gpu_idle_start_time = None
     cpu_heavy_start_time = None
@@ -1375,6 +1376,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     is_net_busy = _f_res["is_net_busy"]
                     high_net_continue_start_time = _f_res["high_net_continue_start_time"]
                     state2_mid_net_first_reset_time = _f_res["mid_net_first_reset_time"]
+                    _restored_power_in_loop = False
                     
                     # 消灯中に「ゲームサーバープレイヤー接続」「連続持続通信」または「WASAPI オーディオストリーム（通話等）」を検知した場合
                     if is_gs_latched or is_net_busy or is_audio_active:
@@ -1390,6 +1392,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                     print(f"\n{get_timestamp()} [タイマーリセット] 🎮 ゲームサーバー接続中 (ポート: {p_ports_str} / 接続数 {p_disp_count}) を検知したためスリープを絶対無効化・タイマーリセットしました。")
                             low_net_standby_start_time = time.monotonic()
                             restore_original_power_scheme()
+                            last_power_plan_restore_time = time.monotonic()
+                            background_net_continue_start_time = None
+                            _restored_power_in_loop = True
                             high_net_continue_start_time = None
                         elif is_audio_active:
                             # 通話/音声発生時は即時スリープタイマーリセット
@@ -1397,6 +1402,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                 print(f"\n{get_timestamp()} [タイマーリセット] 🎙️ 通話/音声ストリームを検知したためスリープタイマーをリセットしました。")
                             low_net_standby_start_time = time.monotonic()
                             restore_original_power_scheme()
+                            last_power_plan_restore_time = time.monotonic()
+                            background_net_continue_start_time = None
+                            _restored_power_in_loop = True
                             high_net_continue_start_time = None
                         elif _f_res["should_reset_timer"]:
                             # 【時限ポート単独通信 ＆ 猶予満了判定】
@@ -1421,6 +1429,9 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                                         print(f"\n{get_timestamp()} [タイマーリセット] 🔄 連続持続通信 ({speed:.1f} > 上限 {dynamic_net_limit:.1f} KB/s [ベース{base_sp:.1f}+マージン{margin_kbs:.1f}]) を {int(_net_reset_dur)}秒間継続検知したためスリープタイマーをリセットしました。")
                                 low_net_standby_start_time = time.monotonic()
                                 restore_original_power_scheme()
+                                last_power_plan_restore_time = time.monotonic()
+                                background_net_continue_start_time = None
+                                _restored_power_in_loop = True
                         elif _f_res["mid_net_expired"]:
                             if not state2_mid_net_notified_expired:
                                 print(f"\n{get_timestamp()} [ノイズ通信上限] ⏱️ 中速バックグラウンド通信 (< {high_net_limit:.1f} KB/s) による延長上限 ({int(_mid_net_grace)}秒) に達しました。スリープ待機へ移行します。")
@@ -1442,10 +1453,11 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                     p_cfg = config.get("power_plan_control", {})
                     if p_cfg.get("enabled", False) and p_cfg.get("power_saver_on_idle_monitor_off", True):
                         bg_saver_limit = p_cfg.get("auto_background_saver_seconds", 60)
+                        _saver_cooldown_ok = (not _restored_power_in_loop) and ((time.monotonic() - last_power_plan_restore_time) >= 15.0)
                         
                         # 1. 低通信が5秒以上継続した場合に「省電力」へ切り替え
-                        # ※ AI高パフォーマンス適用中(is_ai_plan_applied: 3分クールダウン中含む)は絶対に省電力へ落とさない！
-                        if allow_sleep and speed <= normal_net_limit and not app_state.is_ai_plan_applied:
+                        # ※ AI高パフォーマンス適用中(is_ai_plan_applied: 3分クールダウン中含む)および復元直後15秒は省電力へ落とさない！
+                        if allow_sleep and speed <= normal_net_limit and not app_state.is_ai_plan_applied and _saver_cooldown_ok:
                             low_dur = (time.monotonic() - low_net_standby_start_time) if low_net_standby_start_time else 0.0
                             if low_dur >= 5.0 and not app_state.is_power_saver_applied:
                                 saver_guid = get_power_scheme_by_keyword("省電力")
@@ -1456,7 +1468,7 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                         
                         # 2. 消灯放置中に通信が発生しバランスに戻った後、無操作のまま通信が N 秒(初期値60秒)継続した場合
                         # ➔ 「Windows Update/バックグラウンド通信等の自動化タスク」と判定し、再び「省電力」プロファイルへ自動移行！
-                        elif bg_saver_limit > 0 and (not is_audio_active) and (not is_gpu_busy_with_python) and (not app_state.is_ai_plan_applied) and speed > normal_net_limit:
+                        elif bg_saver_limit > 0 and _saver_cooldown_ok and (not is_audio_active) and (not is_gpu_busy_with_python) and (not app_state.is_ai_plan_applied) and speed > normal_net_limit:
                             if background_net_continue_start_time is None:
                                 background_net_continue_start_time = time.monotonic()
                             elif time.monotonic() - background_net_continue_start_time >= bg_saver_limit:
@@ -1469,7 +1481,10 @@ AI学習サーバー・リモートPC向け インテリジェント電源＆モ
                             background_net_continue_start_time = None
 
                         if not allow_sleep and not app_state.is_ai_plan_applied:
+                            if app_state.is_power_saver_applied:
+                                last_power_plan_restore_time = time.monotonic()
                             restore_original_power_scheme()
+                            background_net_continue_start_time = None
                     
                     # 【リretry中の10分継続警告チェック】
                     if is_retrying and retry_start_time is not None and not has_sent_10min_warning:

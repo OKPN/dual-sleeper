@@ -120,10 +120,66 @@ def is_audio_session_active():
                 pass
 
 
+def _parse_nvidia_pmon_output(output):
+    """nvidia-smi pmon 出力から各エントリ [(pid, type_str, sm_pct, cmd_lower)] を返す。"""
+    if not output:
+        return []
+    entries = []
+    col_map = None
+    for line in output.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            hdr = s.lstrip("#").strip().split()
+            if "pid" in hdr and "sm" in hdr and "command" in hdr:
+                col_map = {name: idx for idx, name in enumerate(hdr)}
+            continue
+        parts = s.split()
+        if col_map:
+            idx_pid = col_map.get("pid", 1)
+            idx_type = col_map.get("type", 2)
+            idx_sm = col_map.get("sm", 3)
+            idx_cmd = col_map.get("command", len(parts) - 1)
+        else:
+            if len(parts) < 5:
+                continue
+            idx_pid, idx_type, idx_sm, idx_cmd = 1, 2, 3, len(parts) - 1
+        if len(parts) <= max(idx_pid, idx_type, idx_sm, idx_cmd):
+            continue
+        try:
+            pid = int(parts[idx_pid])
+        except ValueError:
+            continue
+        type_str = parts[idx_type].upper()
+        sm_raw = parts[idx_sm]
+        try:
+            sm_pct = int(sm_raw)
+        except ValueError:
+            sm_pct = 0
+        cmd_lower = os.path.basename(parts[idx_cmd].replace("\\", "/")).lower()
+        entries.append((pid, type_str, sm_pct, cmd_lower))
+    return entries
+
+
+def _query_nvidia_pmon_output():
+    """nvidia-smi pmon -c 1 -s u の出力文字列を取得する。"""
+    try:
+        return subprocess.check_output(
+            ["nvidia-smi", "pmon", "-c", "1", "-s", "u"],
+            shell=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+
 def get_gpu_status(protect_processes, min_vram_mb=500):
     """
     NVIDIA GPUの使用率(%) と、現在GPUを使用している保護対象プロセスの有無を判定します。
-    保護対象プロセス(python等)が実際に指定VRAM(初期値: 500MB)以上を消費している場合のみ保護を有効化します。
+    保護対象プロセス(python等)が実際に指定VRAM(初期値: 500MB)以上を消費しているか、
+    WDDM等でVRAMがN/A(0)の場合は pmon のSM使用率またはプロセス展開メモリを確認して保護を有効化します。
     戻り値: (gpu_utilization_percent, is_protect_process_active)
     """
     gpu_util = 0
@@ -148,6 +204,8 @@ def get_gpu_status(protect_processes, min_vram_mb=500):
             stderr=subprocess.DEVNULL
         ).decode("utf-8").strip()
         
+        pmon_entries = None  # 必要時のみ 1 回遅延取得
+
         if proc_output:
             for line in proc_output.splitlines():
                 line_str = line.strip()
@@ -165,16 +223,27 @@ def get_gpu_status(protect_processes, min_vram_mb=500):
                     a_target = active_filename[:-4] if active_filename.endswith(".exe") else active_filename
                     a_normalized = a_target.replace("-", "_")
                     
-                    # 判定補助: WDDM等でused_mem_mbがN/A(0)の場合、該当プロセスのRAM消費(モデル展開)をチェック
-                    def is_process_actively_consuming(target_name):
+                    # 判定補助: WDDM等でused_mem_mbがN/A(0)の場合、pmon SM稼働率 または RAM/コミット消費をチェック
+                    def is_process_actively_consuming(target_name, target_stem):
+                        nonlocal pmon_entries
                         if used_mem_mb >= min_vram_mb:
                             return True
-                        # used_mem_mbが0(N/A)の場合、psutilで実プロセスのRAM消費(1.5GB以上)を確認して常駐軽量プロセスを除外
+                        # 1) nvidia-smi pmon による SM 使用率確認 (ACE Music 等 rss が小さい worker も捕捉)
+                        if pmon_entries is None:
+                            pmon_entries = _parse_nvidia_pmon_output(_query_nvidia_pmon_output())
+                        for _pid, _ptype, _sm, _cmd in pmon_entries:
+                            _cmd_stem = _cmd[:-4] if _cmd.endswith(".exe") else _cmd
+                            if _cmd == target_name or _cmd_stem == target_stem or target_stem.startswith(_cmd_stem):
+                                if _sm >= 10 or (_ptype == "C" and _sm >= 5):
+                                    return True
+                        # 2) psutil で実プロセスの RSS (1.5GB以上) または仮想コミット VMS (4GB以上) を確認
                         try:
                             for proc in psutil.process_iter(['name', 'memory_info']):
                                 if proc.info['name'] and proc.info['name'].lower() == target_name:
-                                    mem_mb = proc.info['memory_info'].rss / (1024 * 1024)
-                                    if mem_mb >= 1500: # 1.5GB以上のモデル展開
+                                    mi = proc.info['memory_info']
+                                    rss_mb = mi.rss / (1024 * 1024)
+                                    vms_mb = getattr(mi, 'vms', 0) / (1024 * 1024)
+                                    if rss_mb >= 1500 or vms_mb >= 4000:
                                         return True
                         except Exception:
                             pass
@@ -189,7 +258,7 @@ def get_gpu_status(protect_processes, min_vram_mb=500):
                         is_match = (a_target == p_target or a_normalized == p_normalized or 
                                     (len(p_target) >= 4 and p_target in a_target))
                         if is_match:
-                            if is_process_actively_consuming(active_filename):
+                            if is_process_actively_consuming(active_filename, a_target):
                                 protect_active = True
                                 break
                     
@@ -197,7 +266,7 @@ def get_gpu_status(protect_processes, min_vram_mb=500):
                     if not protect_active:
                         ai_kw_list = ["lmstudio", "lm-studio", "llama-server", "llama_server"]
                         if any(kw == a_target or kw in a_target for kw in ai_kw_list):
-                            if is_process_actively_consuming(active_filename):
+                            if is_process_actively_consuming(active_filename, a_target):
                                 protect_active = True
 
                     if protect_active:
